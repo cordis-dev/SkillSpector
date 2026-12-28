@@ -75,7 +75,8 @@ _QUOTE_OPEN_TO_CLOSE: Final = {
 }
 _QUOTE_OPEN_CLASS = "'\"`‘“"
 _MARKDOWN_FENCE_MIN_BACKTICKS: Final = 3
-_FENCE_INFO_RE: Final = re.compile(r"[ \t]*[A-Za-z0-9_+#.-]*[ \t\r]*")
+# A language label cannot start with whitespace. Consume the leading run once.
+_FENCE_INFO_RE: Final = re.compile(r"[ \t]*+[A-Za-z0-9_+#.-]*[ \t\r]*")
 _ALL_QUOTE_CHARACTERS = frozenset((*_QUOTE_OPEN_TO_CLOSE, *_QUOTE_OPEN_TO_CLOSE.values()))
 _PAYLOAD_QUOTE_OPEN_RE: Final = re.compile(rf"[{_QUOTE_OPEN_CLASS}]")
 _DIRECTIVE_PREFILTER_RE: Final = re.compile(
@@ -975,6 +976,25 @@ _HTML_START_TAG_RE = re.compile(
     rf"<([A-Za-z][A-Za-z0-9:-]*)(?:\s+{_HTML_ATTRIBUTE_RE.pattern})*\s*/?>\Z"
 )
 _BACKTICK_RUN_RE = re.compile(r"`+")
+_MARKDOWN_INLINE_TOKEN_RE = re.compile(r"`+|<")
+_MARKDOWN_ATTRIBUTE = (
+    r"[ \t]++[A-Za-z_:][A-Za-z0-9_.:-]*+"
+    r"(?:[ \t]*+=[ \t]*+(?:\"[^\"]*+\"|'[^']*+'|[^ \t\n\r\"'=<>`]++))?+"
+)
+_MARKDOWN_INLINE_CONSTRUCT_RE = re.compile(
+    r"<(?:[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\x00-\x20<>\x7f]*+"
+    r"|[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]++@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*+"
+    rf"|[A-Za-z][A-Za-z0-9-]*+(?:{_MARKDOWN_ATTRIBUTE})*+[ \t]*+/?"
+    r"|/[A-Za-z][A-Za-z0-9-]*+[ \t]*+)>"
+)
+# A tag still open at the end of a line can continue on the next one.
+_MARKDOWN_OPEN_TAG_TAIL_RE = re.compile(
+    r"<(?:[A-Za-z][A-Za-z0-9-]*+(?:[ \t]++[A-Za-z_:][A-Za-z0-9_.:-]*+"
+    r"(?:[ \t]*+=[ \t]*+(?:\"[^\"]*+(?:\"|\Z)|'[^']*+(?:'|\Z)|[^ \t\n\r\"'=<>`]++|\Z))?+)*+"
+    r"|/[A-Za-z][A-Za-z0-9-]*+)[ \t]*+\Z"
+)
+_MARKDOWN_INLINE_TERMINATORS = (("<!--", "-->"), ("<?", "?>"), ("<![CDATA[", "]]>"))
 _HTML_BLOCK_TAG_RE = re.compile(
     r"</?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|"
     r"dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
@@ -987,7 +1007,9 @@ _HTML_MARKDOWN_TAG_NAME_RE = re.compile(r"</?([A-Za-z][A-Za-z0-9-]*)(?=[ \t/>]|$
 _HTML_MARKDOWN_CLOSE_TAG_RE = re.compile(r"</[A-Za-z][A-Za-z0-9-]*[ \t]*>")
 
 
-def _markdown_html_block(raw: str) -> tuple[bool, re.Pattern[str] | None]:
+def markdown_html_block(
+    raw: str, *, paragraph_open: bool = False
+) -> tuple[bool, re.Pattern[str] | None]:
     """Recognize HTML block starts without treating angle-bracket autolinks as tags."""
     if not raw.startswith("<"):
         return False, None
@@ -1000,6 +1022,9 @@ def _markdown_html_block(raw: str) -> tuple[bool, re.Pattern[str] | None]:
         return True, re.compile(">")
     if _HTML_BLOCK_TAG_RE.match(raw):
         return True, None
+    if paragraph_open:
+        # A type-7 custom tag cannot interrupt a CommonMark paragraph.
+        return False, None
     name = _HTML_MARKDOWN_TAG_NAME_RE.match(raw)
     if name is not None and name[1].lower() not in {"script", "pre", "style", "textarea"}:
         complete = raw.rstrip(" \t")
@@ -1036,6 +1061,32 @@ def _html_attribute_closers(content: str, check_runtime: Callable[[], None]) -> 
     parser.close()
     check_runtime()
     return closers
+
+
+def _markdown_inline_construct_end(
+    text: str, start: int, check_runtime: Callable[[], None]
+) -> int | None:
+    """Return where an autolink or raw inline HTML at ``start`` ends.
+
+    ``-1`` means ``start`` is ordinary text. ``None`` means a construct may
+    continue past the end of the line, so the boundary is not proved.
+    """
+    check_runtime()
+    if text.startswith(("<!-->", "<!--->"), start):
+        return text.index(">", start + 4) + 1
+    for opening, closing in _MARKDOWN_INLINE_TERMINATORS:
+        if text.startswith(opening, start):
+            end = text.find(closing, start + len(opening))
+            return None if end < 0 else end + len(closing)
+    if re.match(r"<![A-Za-z]", text[start : start + 3]):
+        end = text.find(">", start)
+        return None if end < 0 else end + 1
+    construct = _MARKDOWN_INLINE_CONSTRUCT_RE.match(text, start)
+    if construct is not None:
+        return construct.end()
+    if _MARKDOWN_OPEN_TAG_TAIL_RE.match(text, start):
+        return None
+    return -1
 
 
 def _markdown_inline_closers(content: str, check_runtime: Callable[[], None]) -> set[int]:
@@ -1078,7 +1129,7 @@ def _markdown_inline_closers(content: str, check_runtime: Callable[[], None]) ->
         # Type-7 HTML starts are treated conservatively even when their
         # ability to interrupt an existing paragraph has not been proved.
         raw = body.lstrip()
-        html_start, html_terminator = _markdown_html_block(raw)
+        html_start, html_terminator = markdown_html_block(raw)
         if html_start:
             html_end = html_terminator
             html_context = context
@@ -1096,15 +1147,29 @@ def _markdown_inline_closers(content: str, check_runtime: Callable[[], None]) ->
             fence = opening[1][0], len(opening[1]), context, last_quote
         else:
             opener: re.Match[str] | None = None
-            for run in _BACKTICK_RUN_RE.finditer(line):
+            text = line.rstrip("\r\n")
+            skip_to = 0
+            for run in _MARKDOWN_INLINE_TOKEN_RE.finditer(text):
+                if run.start() < skip_to:
+                    continue
                 if opener is None:
                     cursor = run.start() - 1
                     while cursor >= 0 and line[cursor] == "\\":
                         cursor -= 1
                     if (run.start() - 1 - cursor) % 2:
                         continue
+                    if run[0] == "<":
+                        # Autolinks and raw inline HTML bind before code spans,
+                        # so a backtick inside one is literal and cannot open a
+                        # span. One that may continue on the next line withholds
+                        # ownership, like an unmatched run.
+                        end = _markdown_inline_construct_end(text, run.start(), check_runtime)
+                        if end is None:
+                            return closers
+                        skip_to = end
+                        continue
                     opener = run
-                elif len(run[0]) == len(opener[0]):
+                elif run[0] != "<" and len(run[0]) == len(opener[0]):
                     closers.update(range(offset + run.start(), offset + run.end()))
                     opener = None
             if opener is not None:
@@ -1749,12 +1814,16 @@ def _bounded_sentence_end(
     maximum_end: int,
     *,
     end_is_truncated: bool,
+    closes_owned_string: Callable[[int], bool] | None = None,
     context_start: int | None = None,
 ) -> tuple[int, bool]:
     # A directive can be inside a quoted string; retain that quote's state.
     scan_start = start if context_start is None else context_start
     for boundary_start, _ in _sentence_boundaries(
-        text, scan_start, min(len(text), maximum_end + 1)
+        text,
+        scan_start,
+        min(len(text), maximum_end + 1),
+        closes_owned_string=closes_owned_string,
     ):
         if start <= boundary_start <= maximum_end:
             return boundary_start, False
@@ -1770,7 +1839,7 @@ def _previous_sentence_boundary(text: str, end: int, maximum_span: int) -> int:
     return last_end
 
 
-def _is_fence_line(text: str, cursor: int) -> bool:
+def _is_fence_line(text: str, cursor: int, end: int) -> bool:
     """Return whether the backtick run at ``cursor`` opens or closes a CommonMark fence.
 
     The run must hold at least three backticks and start its line after at most
@@ -1778,20 +1847,23 @@ def _is_fence_line(text: str, cursor: int) -> bool:
     run after text, an inline span, or an info string that carries prose stays
     an ordinary quote and keeps failing closed.
     """
-    run_end = cursor
-    while run_end < len(text) and text[run_end] == "`":
-        run_end += 1
-    if run_end - cursor < _MARKDOWN_FENCE_MIN_BACKTICKS:
-        return False
     line_start = cursor
     while line_start > 0 and cursor - line_start < 3 and text[line_start - 1] == " ":
         line_start -= 1
     if line_start > 0 and text[line_start - 1] != "\n":
         return False
-    line_end = text.find("\n", run_end)
-    return (
-        _FENCE_INFO_RE.fullmatch(text, run_end, len(text) if line_end < 0 else line_end) is not None
-    )
+    run_end = cursor
+    while run_end < end and text[run_end] == "`":
+        run_end += 1
+    if run_end - cursor < _MARKDOWN_FENCE_MIN_BACKTICKS:
+        return False
+    line_end = text.find("\n", run_end, end)
+    if line_end < 0:
+        # A clipped line cannot prove fence ownership from an unseen suffix.
+        if end < len(text):
+            return False
+        line_end = end
+    return _FENCE_INFO_RE.fullmatch(text, run_end, line_end) is not None
 
 
 def _sentence_boundaries(
@@ -1799,6 +1871,7 @@ def _sentence_boundaries(
     start: int,
     end: int,
     *,
+    closes_owned_string: Callable[[int], bool] | None = None,
     quote_spans: tuple[list[int], list[int]] | None = None,
     check_runtime: Callable[[], None] | None = None,
 ) -> Iterator[tuple[int, int]]:
@@ -1812,7 +1885,7 @@ def _sentence_boundaries(
             check_runtime()
             next_runtime_check = cursor + 1024
         character = text[cursor]
-        if quote_close is None and character == "`" and _is_fence_line(text, cursor):
+        if quote_close is None and character == "`" and _is_fence_line(text, cursor, end):
             # A Markdown code fence line delimits a block; it does not open a
             # quote that would swallow every line break up to the next fence.
             # Any other run of backticks keeps its lexical quote reading.
@@ -1837,8 +1910,13 @@ def _sentence_boundaries(
             and text[cursor - 1].isalnum()
             and text[cursor + 1].isalnum()
         ):
-            quote_start = cursor
-            quote_close = _QUOTE_OPEN_TO_CLOSE[character]
+            # A scan can begin inside an embedded program/string. Its host's
+            # proven closing delimiter does not open a new prose quotation
+            # that swallows subsequent line boundaries. Existing open quotes
+            # still close normally above, and literal contents remain scanned.
+            if closes_owned_string is None or not closes_owned_string(cursor):
+                quote_start = cursor
+                quote_close = _QUOTE_OPEN_TO_CLOSE[character]
         elif character == "\n":
             yield cursor, cursor + 1
         elif character in ".!?" and (cursor + 1 == len(text) or text[cursor + 1].isspace()):
@@ -2360,15 +2438,24 @@ def _classify_directive(
     directive: _Directive,
     *,
     end_is_truncated: bool,
+    closes_owned_string: Callable[[int], bool] | None = None,
     context_start: int | None = None,
 ) -> _DirectiveClassification:
     if directive.exhausted:
         return _DirectiveClassification(None, False, True)
 
     baseline = None
-    if context_start is not None:
-        baseline = _classify_directive(view, directive, end_is_truncated=end_is_truncated)
+    if context_start is not None or closes_owned_string is not None:
+        baseline = _classify_directive(
+            view,
+            directive,
+            end_is_truncated=end_is_truncated,
+        )
         if baseline.active or not baseline.limited:
+            return baseline
+        if directive.unsupported and ("\n" in directive.marker or "\r" in directive.marker):
+            # A marker crossing physical lines cannot borrow a later literal's
+            # closing quote to clear its original incomplete interpretation.
             return baseline
 
     clause_start = _previous_sentence_boundary(
@@ -2382,6 +2469,7 @@ def _classify_directive(
         directive.end,
         scope_cap,
         end_is_truncated=end_is_truncated,
+        closes_owned_string=closes_owned_string,
         context_start=context_start,
     )
     lookahead_cap = min(len(view.text), directive.end + MAX_MARKER_LOOKAHEAD_CHARS)
@@ -2390,6 +2478,7 @@ def _classify_directive(
         directive.end,
         lookahead_cap,
         end_is_truncated=end_is_truncated,
+        closes_owned_string=closes_owned_string,
         context_start=context_start,
     )
     first_sentence_end = lookahead_end
@@ -2408,23 +2497,27 @@ def _classify_directive(
             first_sentence_end + 1,
             lookahead_cap,
             end_is_truncated=end_is_truncated,
+            closes_owned_string=closes_owned_string,
         )
         lookahead_exhausted = lookahead_exhausted or continuation_exhausted
-    if (
-        baseline is not None
-        and context_start is not None
-        and any(
-            pattern.search(view.text, min(clause_start, context_start), lookahead_end) is not None
-            for pattern in (
-                _UNAMBIGUOUS_ACTION_RE,
-                _CONTEXTUAL_ACTION_RE,
-                _PASTE_ACTION_RE,
-            )
+    if baseline is not None and any(
+        pattern.search(
+            view.text,
+            min(clause_start, context_start) if context_start is not None else clause_start,
+            lookahead_end,
+        )
+        is not None
+        for pattern in (
+            _UNAMBIGUOUS_ACTION_RE,
+            _CONTEXTUAL_ACTION_RE,
+            _PASTE_ACTION_RE,
         )
     ):
         # Even an unbound action can acquire its payload through adjacent
         # literals. Wrapper proof may repair an inert method-like header, but
         # it cannot clear a prior limit for a potentially active instruction.
+        # Proven host closers have the same restriction: adjacent literals can
+        # supply the payload after a closer shortens the lexical sentence.
         # Ambiguous or negated action cues also retain that conservative result.
         return baseline
     payloads = _quoted_payloads(view.text, directive, scope_end)
@@ -2595,6 +2688,7 @@ def build_declared_marker_views(
                     0,
                     len(view.text),
                     quote_spans=quote_spans,
+                    closes_owned_string=closes_owned_string,
                     check_runtime=check_runtime,
                 ):
                     pass
@@ -2613,6 +2707,7 @@ def build_declared_marker_views(
             view,
             directive,
             end_is_truncated=source_end_is_truncated,
+            closes_owned_string=closes_owned_string,
             context_start=context_start,
         )
         limited = limited or classification.limited

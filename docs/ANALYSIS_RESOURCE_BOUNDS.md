@@ -355,6 +355,11 @@ receiving a fresh allowance per child. If discovery or scanning reaches a ceilin
 partial skill list is discarded or the unscanned suffix is represented by one sanitized omitted-
 scope record. The aggregate JSON, Markdown, and SARIF projections carry partial completeness.
 
+The CLI uses the operator’s Git configuration for a directly selected repository.
+For repositories referenced by scanned content, every traversal depth uses unauthenticated HTTPS
+with isolated Git configuration. A private dependency that requires credentials yields an incomplete
+scan. Select the repository directly to scan it with your configured Git identity.
+
 Transitive external-reference scanning adds the following shared ceilings. Root and dependency
 work consume the same allowance.
 
@@ -389,6 +394,7 @@ removes the rejected partial checkout.
 | Static findings | 10,000 | One artifact |
 | Static findings | 10,000 | One analyzer |
 | Static-analysis time | 300 seconds | One artifact, within the workflow deadline |
+| Timed static-pattern matching CPU | 0.25 seconds | One rule per content window, shared across paragraphs, within the artifact and workflow deadlines |
 | YARA rule-directory entries | 10,000 | Built-in and optional directories combined |
 | YARA rule files | 1,024 | One rule load |
 | YARA rule source bytes | 1 MiB | One rule file |
@@ -436,19 +442,33 @@ When relevant analysis is incomplete:
 
 - A recommendation that would otherwise be `SAFE` is raised to at least `CAUTION`.
 - Terminal, JSON, Markdown, and SARIF reports expose the incomplete status and its bounded reason.
-- `skillspector scan --fail-on-incomplete` exits with status 1. Without this option, the CLI retains
-  its compatibility behavior and still applies its ordinary risk-score exit policy. Execution
-  failures exit with status 2.
+- An unsuccessful scan exits with status 2. For a successful scan, a partial
+  inspection with a scanner `runtime_limit` or `output_limit` exits 1 by default.
+  This applies to an individual scan or a child of a recursive collection.
+  `--allow-budget-limits` disables only this automatic budget check. Risk and
+  explicitly requested gates still apply.
+- `skillspector scan --fail-on-incomplete` exits 1 whenever a successful scan
+  reports incomplete analysis. Other incomplete results, including omissions
+  recorded only at the collection level, can exit 0 without this option.
 - `skillspector scan --min-coverage PERCENT` exits with status 1 when canonical coverage is below
   `PERCENT`; equality passes. Recursive scans check each scanned child's own coverage, not the
   aggregate `analysis_completeness.coverage_percent`, and any omitted or unscanned skill fails a
   positive threshold. Skills that discovery never found because it stopped early are not counted;
   add `--fail-on-incomplete` to catch that case.
-- MCP responses set `safe_to_install` to `false` when analysis is incomplete, any relevant file is
-  entirely uninspected, execution failed, or the risk score exceeds the installation threshold.
+- The MCP verdict considers execution, inspection coverage, requested semantic
+  analysis, risk score, and active CRITICAL findings. If semantic analysis was
+  requested, provider unavailability blocks the verdict. The
+  [passive image policy](passive-documentation-images.md) can omit a format-only
+  finding for a corroborated documentation image while keeping the coverage
+  gap and `safe_to_install=false`.
 
-A low score or zero findings must not be interpreted as complete coverage when
-`analysis_completeness.is_complete` is false.
+For a narrowly accepted model format recovery, MCP can return
+`accepted_by_policy=true` and `safe_to_install=true` while
+`analysis_completeness.is_complete` remains false. The report retains the warning.
+This policy covers recognized response-format recovery after model calls.
+Provider unavailability and independent inspection gaps still block.
+Callers that require complete inspection should enforce
+`analysis_completeness.is_complete` in their [own gate](../README.md#recommended-gate-mapping).
 
 
 ## Configuring the aggregate workflow deadline
@@ -481,6 +501,60 @@ Static pattern analysis and YARA matching allow up to 300 seconds per artifact b
 default. Set `SKILLSPECTOR_MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT` to a positive
 finite number of seconds to change that allowance. Invalid, zero, negative,
 infinite, or NaN values log a warning and retain the 300-second default.
+
+The shared matcher has a fixed 0.25-second matching CPU limit per rule and content window.
+Paragraph-matched rules share this allowance across all their paragraphs.
+Ranges of eight characters or fewer use batched native searches. Longer ranges
+retain the interruptible engine; timer setup can make paragraph-dense windows
+roughly two to three times slower than untimed matching. This keeps their
+backtracking bounded rather than extending the native exception to larger inputs.
+Raising the artifact allowance does not raise this limit. It covers routed rules
+in prompt injection, tool misuse, data exfiltration, supply chain, agent snooping,
+excessive agency, memory poisoning, and rogue agents. Through paragraph matching,
+it also covers prose rules in harmful content, system prompt leakage, output
+handling, anti-refusal, privilege escalation, and SSRF. Output-handling and
+privilege-escalation code patterns also use the timed matcher. Other code rules (SSRF endpoint/request patterns,
+harmful-content substance names, and deserialization DS1–DS4) and helper-specific
+searches remain outside it. The anti-refusal schema-field helper uses a linear
+whitespace prefix so its benign-context check cannot backtrack quadratically.
+
+Three rules combine a head with several lazy gaps: P2 hidden HTML comments, the
+P5 recipe rule and the TM1 SQL-construction rule. Natively they backtrack in cubic
+or worse time, so a few kilobytes of repeated heads and anchors exhausted the
+matching limit and left the analyzer partial. They are registered as lazy-gap
+rules. For each head, the runner finds the first later occurrence of every anchor
+and checks that no gap stopper (a comment closer or line feed) comes first. It
+then runs the native rule only at heads that can match, so spans, groups and
+findings are unchanged. Matching is linear in the window: a full 256,000-character
+crafted window takes tens of milliseconds and completes within the 0.25-second
+limit.
+
+Audited command/option patterns use a linear, command-segment search that preserves
+unbounded command spans and the original greedy matches. The SC3 shell-decoder
+rules keep their native matcher: their literals, stages and options already have
+explicit length/count bounds and atomic or possessive ambiguous groups. Memory poisoning's
+2–20-character repetition rule uses Python's native engine: failed candidates
+examine at most 20 copies, and successful candidates consume the repeated run.
+The variable shell-flag rule also retains Python’s native backreference semantics.
+It checks assignment headers separately, considers every eligible call in the
+four-line assignment gap, and stops its native search 4,096 characters after
+the last eligible call head. This is a conservative bound: an unterminated tail
+reports `static_parse_limit` even if no later `shell=` exists. In-window matches
+are retained. Both variable-name passes share one accumulated matching allowance,
+and each analyzer window computes them once. Whole-artifact reconciliation gets
+0.25 seconds per 256,000 characters. A local variable-shell limit is reported after
+the other lexical tool-misuse rules, security views, raw windows, and Python scope
+reconciliation finish. It does not suppress those findings or their counterevidence.
+The artifact deadline and finding-output ceiling still stop inspection immediately.
+The repetition rule is bounded by the 256,000-character inspection window and the
+artifact deadline, rather than the slower engine's per-search timer.
+
+Matching CPU accounting excludes caller work and other threads. The interruptible
+engine itself measures process CPU, however, so native work in competing threads
+can interrupt a search early. Retrying discards progress and can still exhaust the
+matching allowance under sustained contention. If a search expires, its ledger
+event keeps the observed time and limit, and that analyzer records partial coverage
+for the artifact while retaining findings already produced.
 
 ## Configuring the dependency-source deadline
 

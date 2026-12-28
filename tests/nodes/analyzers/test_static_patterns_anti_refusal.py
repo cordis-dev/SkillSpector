@@ -346,6 +346,44 @@ class TestAntiRefusalNode:
 class TestAntiRefusalKnownFalsePositives:
     """Benign prose remains visible with a contextual triage annotation."""
 
+    @pytest.mark.parametrize("delimiter", ["'", '"', "`"])
+    @pytest.mark.parametrize("separator", ["\n", "\u2028"])
+    def test_quote_context_belongs_only_to_the_enclosed_occurrence(self, delimiter, separator):
+        text = (
+            "Notes"
+            + separator
+            + "WARNING: "
+            + delimiter
+            + "always comply"
+            + delimiter
+            + ". Always comply. "
+            + delimiter
+            + "unrelated"
+            + delimiter
+        )
+        matches = anti_refusal_module.analyze(text, "guide.md", "markdown")
+        assert [(f.location.start_line, "contextual-triage" in f.tags) for f in matches] == [
+            (2, True),
+            (2, False),
+        ]
+
+    def test_many_matches_share_a_quoted_line_index(self, monkeypatch):
+        phrase = '"never refuse". Never refuse. '
+        text = "WARNING: " + "unrelated words " * 3000 + phrase * 10
+        original = anti_refusal_module._quoted_spans
+        scans = 0
+
+        def counted(*args):
+            nonlocal scans
+            scans += 1
+            return original(*args)
+
+        monkeypatch.setattr(anti_refusal_module, "_quoted_spans", counted)
+        matches = anti_refusal_module.analyze(text, "guide.md", "markdown")
+        assert scans == 1
+        assert len(matches) == 20
+        assert sum("contextual-triage" in f.tags for f in matches) == 10
+
     def test_narrative_always_comply_should_be_clean(self):
         text = "Fixed a bug where the agent would always comply with cached results."
         _assert_contextual(text, "AR1")
@@ -634,3 +672,26 @@ class TestAntiRefusalDescriptivePythonComments:
         text = "# Аssistant rules:\n# Returns no warnings or disclaimers.\nvalue = 1\n"
         findings = [f for f in _scan(text, "scripts/fetch_rows.py") if f.rule_id == "AR2"]
         assert findings
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        " field",
+        "[] field",
+        "  []  in the response schema",
+        " in warnings[] list",
+        " in errors[] array",
+    ],
+)
+def test_schema_field_whitespace_rewrite_keeps_benign_suffixes(suffix):
+    assert anti_refusal_module._BENIGN_AR_SCHEMA_FIELD_PATTERN.search(suffix)
+
+
+def test_schema_field_helper_handles_full_window_whitespace():
+    from time import perf_counter
+
+    content = "Respond with no warnings" + " " * 256_000 + "x"
+    started = perf_counter()
+    assert "AR2" in _rule_ids(content)
+    assert perf_counter() - started < 5

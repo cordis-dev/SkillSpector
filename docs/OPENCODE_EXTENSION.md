@@ -4,19 +4,34 @@ SkillSpector can be installed into OpenCode as a local extension. The extension 
 
 ## Requirements
 
-- OpenCode installed.
-- Python `>=3.12,<3.15`.
+- OpenCode 1.x. The extension uses the V1 custom tool API. OpenCode 2.x
+  requires a [plugin port](https://opencode.ai/docs/build/plugins/migrate-v1/#migrate-custom-tools).
+- Python in the [package's supported range](../pyproject.toml); Python 3.12 or 3.13
+  is recommended for prebuilt YARA wheels. See the
+  [installation notes](../README.md#python-installation-notes).
 - `uv` recommended.
 - This repo checked out locally.
 - Node 22+ to run the extension unit tests (type stripping, no extra dependencies).
 
 ## Install
 
-Copy this repo's `.opencode/` directory into your project (or `~/.config/opencode/` for global use):
+For one project, copy this repo's `.opencode/` directory into the project root:
 
 ```bash
 cp -r /path/to/SkillSpector/.opencode /path/to/my-project/
 ```
+
+For all projects, copy `tools/` and `commands/` directly into your OpenCode
+configuration directory:
+
+```bash
+opencode_config="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
+mkdir -p "$opencode_config"
+cp -R /path/to/SkillSpector/.opencode/tools /path/to/SkillSpector/.opencode/commands "$opencode_config/"
+```
+
+This puts the slash command at `$opencode_config/commands/skillspector.md` and
+the tool and its helper in `$opencode_config/tools/`.
 
 Make sure `skillspector` is on PATH, or point `SKILLSPECTOR_BIN` at the binary:
 
@@ -24,7 +39,11 @@ Make sure `skillspector` is on PATH, or point `SKILLSPECTOR_BIN` at the binary:
 export SKILLSPECTOR_BIN=/path/to/SkillSpector/.venv/bin/skillspector
 ```
 
-Then reload OpenCode or start a new session; `/skillspector` is auto-discovered.
+Restart OpenCode or start a new session to discover `/skillspector`.
+To verify a global install on OpenCode 1.x, run `opencode debug config`
+from a directory with no `.opencode/` in it or any parent directory.
+Check that `skillspector` appears under `command`. A project-local copy
+can otherwise hide a misplaced global installation.
 
 ## Basic scan
 
@@ -37,13 +56,29 @@ In OpenCode:
 Equivalent CLI (static analysis only):
 
 ```bash
-skillspector scan ./my-skill --no-llm
+skillspector scan ./my-skill --no-llm --format json
 ```
 
 Before starting the CLI, the tool asks OpenCode for the capabilities used by
 that invocation: target reads (and remote fetches), report writes, external
 paths, and the CLI subprocess. A denied request stops the invocation before
 the subprocess starts.
+
+### Permissions and path checks
+
+- OpenCode saves an "always" answer as a wildcard rule, where `*` and `?`
+  match any text and `\` matches `/`. When a target, report path, URL or
+  binary path contains one of these characters literally (`\` only outside
+  Windows), the tool saves no rule, so the approval covers that call only.
+- Before starting the CLI, the tool refuses a local target, report path or
+  absolute binary path that passes through a symlink. The CLI repeats the
+  target and report checks when it opens files, without following symlinks,
+  so a symlink swapped in after the tool's check makes the scan fail instead
+  of reading or writing somewhere else.
+- The CLI binary is trusted by location: `SKILLSPECTOR_BIN`, the worktree's
+  `.venv`, or `PATH`. Anyone who can write to that location can change what
+  runs, with or without a symlink, so keep the binary where only you can
+  write.
 
 ## Tool parameters
 
@@ -76,7 +111,7 @@ Use skillspector_scan on ./my-skill with noLlm=false.
 export SKILLSPECTOR_PROVIDER=nv_build
 export NVIDIA_INFERENCE_KEY=nvapi-...
 # Optional; omit to use nv_build's bundled default model.
-# export SKILLSPECTOR_MODEL=z-ai/glm-5.3
+# export SKILLSPECTOR_MODEL=z-ai/glm-5.3-flash
 ```
 
 Other valid providers and their credential variables are listed in the main
@@ -95,4 +130,6 @@ node --test tests/opencode/skillspector_scan_lib.test.ts
 
 ## Remove
 
-Delete the copied `.opencode/tools/skillspector_scan.*` and `.opencode/commands/skillspector.md` files.
+Remove `tools/skillspector_scan.ts`, `tools/skillspector_scan_lib.ts`, and
+`commands/skillspector.md` from your project's `.opencode/` directory or
+the global `$opencode_config` directory used above.

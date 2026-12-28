@@ -35,7 +35,6 @@ from urllib.parse import urlparse
 
 from skillspector import __version__
 from skillspector.cleanup import TempDirTracker, cleanup_result
-from skillspector.constants import RISK_THRESHOLD
 from skillspector.graph import graph
 from skillspector.graph_proxy import restore_package_graph_export
 from skillspector.inspection_ledger import (
@@ -46,6 +45,7 @@ from skillspector.llm_utils import is_llm_available
 from skillspector.logging_config import get_logger
 from skillspector.nodes.analyzers import ANALYZER_MODULES
 from skillspector.nodes.report import redact_llm_error
+from skillspector.scan_policy import RISK_THRESHOLD, has_active_critical
 from skillspector.semantic_runtime import (
     format_recovery_runtime_accepted,
     llm_runtime_available,
@@ -110,6 +110,7 @@ async def run_scan(
     *,
     use_llm: bool = True,
     output_format: str = "json",
+    include_report: bool = True,
     allow_local_targets: bool = True,
     yara_rules_dir: str | None = None,
 ) -> dict[str, Any]:
@@ -123,6 +124,9 @@ async def run_scan(
             what actually happened.
         output_format: Format of the embedded ``report`` string. One of
             :data:`VALID_FORMATS`.
+        include_report: Include the rendered ``report`` string (default).
+            Set to ``False`` to return the structured verdict without that field.
+            Analysis and output-format validation still run normally.
         allow_local_targets: Whether local filesystem targets are allowed.
             HTTP MCP calls set this to ``False`` so routable servers do not
             accept caller-controlled local paths or use ambient Git credentials.
@@ -221,8 +225,10 @@ async def run_scan(
             and format_recovery_runtime_accepted(result, ANALYZER_MODULES)
         )
         analysis_requirement_met = not use_llm or llm_runtime_complete or accepted_by_policy
+        critical = has_active_critical(findings)
         safe_to_install = (
-            risk_score <= RISK_THRESHOLD
+            not critical
+            and risk_score <= RISK_THRESHOLD
             and execution_successful
             and entirely_uninspected == 0
             and (partially_inspected == 0 or accepted_by_policy)
@@ -234,9 +240,11 @@ async def run_scan(
             and analysis_requirement_met
         )
         recommendation = result.get("risk_recommendation")
-        if not analysis_requirement_met and recommendation == "SAFE":
+        if critical:
+            recommendation = "DO_NOT_INSTALL"
+        elif not analysis_requirement_met and recommendation == "SAFE":
             recommendation = "CAUTION"
-        return {
+        verdict = {
             "target": target,
             "risk_score": risk_score,
             "severity": result.get("risk_severity"),
@@ -246,7 +254,6 @@ async def run_scan(
             "analysis_completeness": analysis_completeness,
             "accepted_by_policy": accepted_by_policy,
             "findings": [f.to_dict() for f in findings],
-            "report": result.get("report_body") or "",
             # Honest LLM accounting — never silently imply a full semantic scan.
             "llm_requested": use_llm,
             "llm_available": llm_available,
@@ -254,6 +261,9 @@ async def run_scan(
             "scan_mode": "static+llm" if llm_used else "static-only",
             "version": __version__,
         }
+        if include_report:
+            verdict["report"] = result.get("report_body") or ""
+        return verdict
     finally:
         if result is not None:
             cleanup_result(result)
@@ -287,6 +297,7 @@ def build_server(name: str = "skillspector", *, allow_local_targets: bool = Fals
         target: str,
         use_llm: bool = True,
         output_format: str = "json",
+        include_report: bool = True,
     ) -> dict[str, Any]:
         """Scan an AI agent skill for security risks before installing it.
 
@@ -299,11 +310,17 @@ def build_server(name: str = "skillspector", *, allow_local_targets: bool = Fals
         ``llm_used`` / ``scan_mode`` fields report whether the semantic LLM pass
         actually ran, so a low score from a static-only scan is not mistaken for
         a clean full scan.
+
+        ``include_report`` defaults to true. Set it to false to omit the rendered
+        ``report`` string while retaining all structured verdict fields and
+        findings. Details available only in the full report are then omitted.
+        ``output_format`` must still be a supported format.
         """
         return await run_scan(
             target,
             use_llm=use_llm,
             output_format=output_format,
+            include_report=include_report,
             allow_local_targets=allow_local_targets,
         )
 

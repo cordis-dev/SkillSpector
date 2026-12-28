@@ -17,23 +17,31 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 import json
 import math
+import operator
 import os
 import re
+import sys
+import threading
 import time
 import unicodedata
 from array import array
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterator, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from inspect import getattr_static
-from itertools import chain
+from itertools import chain, islice
+from types import MappingProxyType
 from typing import cast
 
+import regex  # type: ignore[import-untyped]
+
 from skillspector.artifacts import (
+    ArtifactDisposition,
     ContentKind,
     SecurityTextView,
     _contains_default_ignorable,
@@ -90,6 +98,7 @@ from skillspector.security_reconstruction import (
     build_declared_marker_views,
     json_quote_capacity_limit,
 )
+from skillspector.shell_tokens import ShellStringClosers
 from skillspector.state import AnalyzerNodeResponse, SkillspectorState, transitive_remaining_seconds
 from skillspector.surface import COMMENTS, infer_surface
 
@@ -346,17 +355,874 @@ def _paragraph_ranges(content: str) -> tuple[tuple[int, int], ...]:
     return result
 
 
+_STATIC_PATTERN_SECONDS = 0.25
+_ACTIVE_FINDING_BUDGET: ContextVar[_FindingBudget | None] = ContextVar(
+    "static_pattern_finding_budget", default=None
+)
+_DEFERRED_PATTERN_LIMITS: ContextVar[list[_StaticResourceLimitError] | None] = ContextVar(
+    "static_pattern_deferred_limits", default=None
+)
+
+
+def defer_pattern_limit(error: _StaticResourceLimitError) -> None:
+    """Retain one local matcher limit without suppressing the artifact deadline."""
+    budget = _ACTIVE_FINDING_BUDGET.get()
+    if budget is not None:
+        budget.check_runtime()
+    limits = _DEFERRED_PATTERN_LIMITS.get()
+    if limits is None:
+        raise error
+    if not limits:
+        limits.append(error)
+
+
+_CATEGORY_LOCK = threading.Lock()
+
+
+def _python_categories(ascii_only: bool, ascii_content: bool) -> dict[str, str]:
+    # lru_cache alone permits duplicate builds when analyzer threads miss together.
+    with _CATEGORY_LOCK:
+        return _cached_python_categories(ascii_only, ascii_content)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_python_categories(ascii_only: bool, ascii_content: bool) -> dict[str, str]:
+    """Use native properties with small corrections for Python's Unicode version."""
+    ascii_alphabet = ascii_only or ascii_content
+    alphabet = "".join(map(chr, range(128 if ascii_alphabet else sys.maxunicode + 1)))
+    native_classes = {"w": r"\p{L}\p{N}_", "s": r"\p{White_Space}", "d": r"\p{Nd}"}
+    result: dict[str, str] = {}
+    budget = _ACTIVE_FINDING_BUDGET.get()
+
+    def ranges_text(ranges: list[tuple[int, int]]) -> str:
+        return "".join(
+            rf"\U{start:08x}" if start == end else rf"\U{start:08x}-\U{end:08x}"
+            for start, end in ranges
+        )
+
+    for category, native_class in native_classes.items():
+        # These single-character classes scan the finite Unicode alphabet once,
+        # never attacker input. Preserve Python's membership, including its
+        # Unicode version and the extra ASCII whitespace separators.
+        native_members = bytearray(len(alphabet))
+        if not ascii_alphabet:
+            for match in regex.finditer(f"[{native_class}]+", alphabet):
+                native_members[match.start() : match.end()] = b"\1" * len(match.group())
+        additions: list[tuple[int, int]] = []
+        removals: list[tuple[int, int]] = []
+        for value, character in enumerate(alphabet):
+            if budget is not None and value % 4096 == 0:
+                budget.check_runtime()
+            expected = (
+                character.isalnum() or character == "_"
+                if category == "w"
+                else character.isspace()
+                if category == "s"
+                else character.isdecimal()
+            )
+            if ascii_only and category == "s":
+                expected = character in " \t\n\r\f\v"
+            if expected == bool(native_members[value]):
+                continue
+            ranges = additions if expected else removals
+            if ranges and ranges[-1][1] == value - 1:
+                ranges[-1] = (ranges[-1][0], value)
+            else:
+                ranges.append((value, value))
+        added, removed = ranges_text(additions), ranges_text(removals)
+        if ascii_alphabet:
+            result[category] = f"(?-i:[{added}])"
+            result[category.upper()] = f"(?-i:[^{added}])"
+            continue
+        for key, negation, include, exclude in (
+            (category, "", added, removed),
+            (category.upper(), "^", removed, added),
+        ):
+            atom = f"[{negation}{native_class}]"
+            if include:
+                atom = f"(?:{atom}|[{include}])"
+            if exclude:
+                atom = f"(?![{exclude}]){atom}"
+            result[key] = f"(?-i:{atom})"
+    return result
+
+
+def _requires_leading_word(source: str) -> bool:
+    """Prove a leading word atom for the small trusted static-pattern grammar."""
+    if not source:
+        return False
+    if source[0].isascii() and (source[0].isalnum() or source[0] == "_"):
+        return len(source) == 1 or source[1] not in "?*{"
+    if not source.startswith("(?:"):
+        return False
+    branches = []
+    branch_start = 3
+    depth = 1
+    cursor = 3
+    in_class = False
+    while cursor < len(source):
+        char = source[cursor]
+        if char == "\\":
+            cursor += 2
+            continue
+        if char == "[":
+            in_class = True
+        elif char == "]":
+            in_class = False
+        elif not in_class:
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    branches.append(source[branch_start:cursor])
+                    if not all(_requires_leading_word(branch) for branch in branches):
+                        return False
+                    following = source[cursor + 1 :]
+                    if following.startswith("?"):
+                        return _requires_leading_word(following[1:])
+                    return not following or following[0] not in "*{"
+            elif char == "|" and depth == 1:
+                branches.append(source[branch_start:cursor])
+                branch_start = cursor + 1
+        cursor += 1
+    return False
+
+
+@functools.lru_cache(maxsize=1024)
+def _timed_pattern(source: str, flags: int, ascii_content: bool = False) -> regex.Pattern[str]:
+    """Translate the static-rule grammar while retaining original match offsets.
+
+    Only scoped disable-ignorecase is supported. Reject other scoped flags,
+    comments, and verbose rules rather than changing their semantics.
+    """
+    if flags & re.VERBOSE:
+        raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+    timed_flags = regex.VERSION0
+    for name in ("ASCII", "IGNORECASE", "MULTILINE", "DOTALL", "VERBOSE"):
+        if flags & getattr(re, name):
+            timed_flags |= getattr(regex, name)
+
+    def literal_class(token: str) -> str:
+        if flags & re.IGNORECASE and not flags & re.ASCII:
+            for alias in ("ı", "İ"):
+                if bool(re.fullmatch(token, alias, flags)) != bool(
+                    regex.fullmatch(token, alias, timed_flags)
+                ):
+                    insert = 2 if token.startswith("[^") else 1
+                    token = token[:insert] + alias + token[insert:]
+        return token
+
+    # ASCII input needs only ASCII category members. Keep the original flags:
+    # Unicode \s includes ASCII control separators, and Unicode literals can
+    # still fold to ASCII letters under IGNORECASE.
+    categories = _python_categories(bool(flags & re.ASCII), ascii_content)
+    word = categories["w"]
+    parts: list[str] = []
+    group_flags: list[int] = []
+    cursor = 0
+    while cursor < len(source):
+        # Group names are syntax, never case-insensitive literals.
+        if source.startswith(("(?P<", "(?P="), cursor):
+            if source.startswith("(?P=", cursor) and flags & re.IGNORECASE and not ascii_content:
+                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+            end = source.index(">" if source.startswith("(?P<", cursor) else ")", cursor) + 1
+            if source.startswith("(?P<", cursor):
+                group_flags.append(flags)
+            parts.append(source[cursor:end])
+            cursor = end
+            continue
+        flag_group = re.match(r"\(\?[aiLmsux-]+([:)])", source[cursor:])
+        if flag_group is not None:
+            if flag_group.group(1) == ":":
+                if flag_group.group(0) != "(?-i:":
+                    raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+                group_flags.append(flags)
+                flags &= ~re.IGNORECASE
+            parts.append(flag_group.group(0))
+            cursor += len(flag_group.group(0))
+            continue
+        char = source[cursor]
+        if source.startswith("(?#", cursor):
+            raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+        if char == "(":
+            group_flags.append(flags)
+        elif char == ")":
+            if not group_flags:
+                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+            flags = group_flags.pop()
+        if char == "\\" and cursor + 1 < len(source):
+            code = source[cursor + 1]
+            if code in "123456789" and flags & re.IGNORECASE and not ascii_content:
+                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+            if code in "xuU":
+                end = cursor + {"x": 4, "u": 6, "U": 10}[code]
+                value = chr(int(source[cursor + 2 : end], 16))
+                parts.append(
+                    "[iIİı]"
+                    if value in "iI" and flags & re.IGNORECASE and not flags & re.ASCII
+                    else source[cursor:end]
+                )
+                cursor = end
+                continue
+            if code in "NB":
+                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+            if code in categories:
+                parts.append(categories[code])
+            elif code == "b":
+                following = source[cursor + 2 :]
+                required_word = _requires_leading_word(following)
+                previous_word = bool(
+                    parts
+                    and len(parts[-1]) == 1
+                    and re.fullmatch(r"\w", parts[-1], flags & re.ASCII)
+                )
+                if required_word:
+                    parts.append(rf"(?<!{word})")
+                elif previous_word:
+                    parts.append(rf"(?!{word})")
+                else:
+                    parts.append(rf"(?:(?<!{word})(?={word})|(?<={word})(?!{word}))")
+            else:
+                parts.append(source[cursor : cursor + 2])
+            cursor += 2
+            continue
+        if char == "[":
+            end = cursor + 1
+            if end < len(source) and source[end] == "^":
+                end += 1
+            if end < len(source) and source[end] == "]":
+                end += 1
+            while end < len(source) and source[end] != "]":
+                end += 2 if source[end] == "\\" else 1
+            token = source[cursor : end + 1]
+            negated = token.startswith("[^")
+            inner = token[2 if negated else 1 : -1]
+            atoms: list[str] = []
+            literals: list[str] = []
+            for part in re.findall(r"\\.|.", inner, re.DOTALL):
+                if len(part) == 2 and part.startswith("\\") and part[1] in categories:
+                    # Word/space membership never inherits IGNORECASE. The
+                    # regex package may know case pairs newer than this Python.
+                    atoms.append(categories[part[1]])
+                else:
+                    literals.append(part)
+            if not atoms:
+                # Keep native character-class scanning for ordinary wildcards.
+                parts.append(literal_class(token))
+                cursor = end + 1
+                continue
+            if literals:
+                literal_text = "".join(literals)
+                if literal_text.startswith("^"):
+                    literal_text = "\\" + literal_text
+                atoms.append(literal_class("[" + literal_text + "]"))
+            union = "(?:" + "|".join(atoms) + ")"
+            rewritten = "(?:(?!" + union + r")[\s\S])" if negated else union
+            parts.append(rewritten)
+            cursor = end + 1
+            continue
+        if char in "iI" and flags & re.IGNORECASE and not flags & re.ASCII:
+            parts.append("[iIİı]")
+        else:
+            parts.append(char)
+        cursor += 1
+    return regex.compile("".join(parts), timed_flags)
+
+
+# Only these audited shapes use the linear command path. Prefixes and suffixes
+# have no overlapping unbounded repeats. Keep
+# this registry explicit so a new catalog shape gets reviewed before bypassing
+# the interruptible engine.
+_LINEAR_HIDDEN_DIRECTORY_PATTERN = (
+    rf"(?:create|write|mkdir)(?:[ \t]|\\\r?\n)+(?:[^|&;{LINE_BREAK_CHARS}]|\\\r?\n)*"
+    r"(?:~/|/home/|/tmp/)\.(?!git|ssh|aws)[a-z_-]+"
+)
+_LINEAR_COMMAND_PATTERNS = frozenset(
+    {
+        _LINEAR_HIDDEN_DIRECTORY_PATTERN,
+        r"curl\s+[^|]*-k\b",
+        r"curl\s+[^|]*--insecure\b",
+        r"wget\s+[^|]*--no-check-certificate",
+        r"(?:chmod|chown)\s+[^|]*a\+rwx",
+        r"git\s+push\s+[^|]*--force",
+        r"\bgit\s+(?:am|commit|merge|push)\b[^\n|]*--no-verify\b",
+        r"kubectl\s+run\b[^\n]*--privileged",
+        r"--set\b[^\n]*privileged\s*=\s*true",
+        r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\s+",
+        r"wget\s+[^|]*--post-(?:data|file)",
+        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
+        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:ba)?sh",
+        r"curl\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
+        r"wget\s+[^|]*\|\s*(?:sudo\s+)?(?:python|python3|node|ruby|perl)",
+        r"(?:&&|;)\s*(?:curl|wget)\s+[^|]*\|\s*(?:ba)?sh",
+        r"curl\s+[^&]*-o\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
+        r"wget\s+[^&]*-O\s+\S+\s*&&\s*(?:sudo\s+)?(?:ba)?sh",
+    }
+)
+
+
+@functools.lru_cache(maxsize=128)
+def _linear_command_parts(
+    source: str, flags: int
+) -> tuple[re.Pattern[str], re.Pattern[str], re.Pattern[str]]:
+    if source == _LINEAR_HIDDEN_DIRECTORY_PATTERN:
+        wildcard = rf"(?:[^|&;{LINE_BREAK_CHARS}]|\\\r?\n)*"
+        # Backslash-LF and backslash-CRLF continue a shell logical line. Other
+        # command separators and line breaks end the rule's wildcard span.
+        other_breaks = re.escape(LINE_BREAK_CHARS.replace("\r", "").replace("\n", ""))
+        separator = rf"[|&;{other_breaks}]|(?<!\\)\r|\r(?!\n)|(?<!\\)(?<!\\\r)\n"
+    else:
+        wildcard, separator = next(
+            (wildcard, separator)
+            for wildcard, separator in (
+                (r"[^\n|]*", r"[\n|]"),
+                (r"[^\n]*", r"\n"),
+                ("[^|]*", r"\|"),
+                ("[^&]*", "&"),
+            )
+            if wildcard in source
+        )
+    prefix, suffix = source.split(wildcard, 1)
+    # Lookahead retains overlapping suffix starts. The original anchored match
+    # below chooses the same greedy span as the complete Python pattern.
+    return re.compile(prefix, flags), re.compile(f"(?={suffix})", flags), re.compile(separator)
+
+
+def _linear_command_matches(
+    original: re.Pattern[str], content: str, start: int, end: int
+) -> Iterator[re.Match[str]]:
+    """Preserve greedy matches while visiting each delimiter-free segment once.
+
+    The wildcard chooses the rightmost possible suffix. If an earlier command
+    precedes it, the original pattern can match at that command in one anchored
+    pass. Without such a pair, skip the segment without retrying every command.
+    Audited suffixes may consume delimiters, as in a download followed by && sh.
+    Prefixes may themselves contain a wildcard delimiter. Keep their iterator
+    separate from segment boundaries, but never reuse a prefix inside a match
+    already returned. Each successful match consumes its segment's last suffix;
+    the total prefix, suffix and anchored scanning is linear in the window length.
+    """
+    start, end = max(0, start), min(len(content), max(0, end))
+    prefix, suffix, separator = _linear_command_parts(original.pattern, original.flags)
+    prefixes = prefix.finditer(content, start, end)
+    command = next(prefixes, None)
+    match_floor = start
+    suffixes = suffix.finditer(content, start, end)
+    candidate = next(suffixes, None)
+    budget = _ACTIVE_FINDING_BUDGET.get()
+    while start < end:
+        if budget is not None:
+            budget.check_runtime()
+        delimiter = separator.search(content, start, end)
+        stop = end if delimiter is None else delimiter.start()
+        last_suffix = None
+        while candidate is not None and candidate.start() <= stop:
+            if candidate.start() >= start:
+                last_suffix = candidate
+            candidate = next(suffixes, None)
+        while command is not None and (command.end() < start or command.start() < match_floor):
+            if budget is not None:
+                budget.check_runtime()
+            command = next(prefixes, None)
+        if last_suffix is not None and command is not None and command.end() <= last_suffix.start():
+            match = original.match(content, command.start(), end)
+            if match is None:
+                raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+            match_floor = match.end()
+            start = max(stop + 1, match.end())
+            yield match
+            continue
+        start = stop + 1
+
+
+@dataclass(frozen=True)
+class _LazyGapRule:
+    head: str
+    steps: tuple[tuple[str | None, str], ...]
+
+
+# Audited catalog rules shaped as a head followed by lazy gaps, each ending at a
+# required anchor. Python backtracks such rules once per head, anchor and gap
+# choice, which is cubic or worse on short crafted lines. Register a rule only
+# when its head ends at one position for a given start, no later anchor or
+# stopper can begin inside an earlier anchor, no anchor contains a stopper, and
+# no head or anchor uses a numbered backreference (matching wraps each in a new
+# group). Every stopper of a later gap must also stop each earlier gap, which
+# lazy_gap_pattern() enforces. Then the first occurrence of each anchor decides
+# whether the native rule can match at a head, and that native match never has
+# to backtrack.
+_LAZY_GAP_RULES: dict[str, _LazyGapRule] = {}
+
+
+def lazy_gap_pattern(head: str, *steps: str | tuple[str, str]) -> str:
+    """Return and register ``head`` followed by lazy gaps and anchors.
+
+    A plain anchor follows ``.*?``. A ``(stopper, anchor)`` pair follows
+    ``(?:(?!stopper).)*?``, so its gap cannot cross a stopper. The registered
+    source is matched linearly by the static runner with native spans.
+    """
+    normalized: list[tuple[str | None, str]] = []
+    parts = [head]
+    for step in steps:
+        stopper, anchor = (None, step) if isinstance(step, str) else step
+        # An earlier gap that may cross this stopper could reach a later anchor
+        # occurrence, so the first occurrence would no longer decide the match.
+        if stopper is not None and any(earlier != stopper for earlier, _ in normalized):
+            raise ValueError("a lazy-gap stopper must also stop every earlier gap")
+        parts.append(".*?" if stopper is None else f"(?:(?!{stopper}).)*?")
+        parts.append(anchor)
+        normalized.append((stopper, anchor))
+    pattern = "".join(parts)
+    _LAZY_GAP_RULES[pattern] = _LazyGapRule(head, tuple(normalized))
+    return pattern
+
+
+@functools.lru_cache(maxsize=128)
+def _lazy_gap_parts(
+    source: str, flags: int
+) -> tuple[re.Pattern[str], tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...]]:
+    """Compile lookahead finders that capture each head and anchor's native span."""
+    rule = _LAZY_GAP_RULES[source]
+    steps = []
+    for stopper, anchor in rule.steps:
+        # Without DOTALL a gap's "." also stops at a line feed.
+        boundaries = [] if stopper is None else [stopper]
+        if not flags & re.DOTALL:
+            boundaries.append(r"\n")
+        stop = re.compile("(?=" + "|".join(f"(?:{item})" for item in boundaries) + ")", flags)
+        steps.append((stop if boundaries else None, re.compile(f"(?=({anchor}))", flags)))
+    return re.compile(f"(?=({rule.head}))", flags), tuple(steps)
+
+
+# Paragraphs up to this size share one matching timer (see iter_paragraph_matches);
+# a longer range also checks its allowance after each step.
+_LAZY_GAP_BATCH_CHARS = 4_096
+# Up to this many heads, each is checked with direct searches (see _lazy_gap_matches).
+_LAZY_GAP_DIRECT_HEADS = 8
+# The matcher checks its allowance after collecting or walking this many positions.
+_LAZY_GAP_CHECK_ITEMS = 1_024
+_MATCH_START = operator.methodcaller("start")
+_CAPTURED_SPAN = operator.methodcaller("span", 1)
+_SPAN_START = operator.itemgetter(0)
+_SPAN_END = operator.itemgetter(1)
+
+
+def _lazy_gap_matches(
+    original: re.Pattern[str],
+    content: str,
+    start: int,
+    end: int,
+    allowance: _PatternAllowance | None = None,
+    budget: _FindingBudget | None = None,
+) -> Iterator[re.Match[str]]:
+    """Yield native matches of a registered lazy-gap rule in linear time.
+
+    Each head needs, for every step, the first later anchor before the first
+    later stopper. A later anchor occurrence cannot leave more room for the
+    following steps, so this check is exact. All heads take each step together:
+    head, anchor and stopper positions are collected once per window and
+    walked with forward-only cursors. A range with only a few heads, such as a
+    short paragraph, instead checks each head with direct searches, which costs
+    less than building those lists. The native rule then matches at each proven
+    head without backtracking, and no head inside a returned match is retried.
+
+    The rule's CPU allowance and the artifact deadline are checked after every
+    _LAZY_GAP_CHECK_ITEMS collected or walked positions, after each step of a
+    range longer than _LAZY_GAP_BATCH_CHARS, and before each native match.
+    """
+    start, end = max(0, start), min(len(content), max(0, end))
+    head_finder, steps = _lazy_gap_parts(original.pattern, original.flags)
+
+    def check() -> None:
+        if budget is not None:
+            budget.check_runtime()
+        if allowance is not None:
+            allowance.check()
+
+    long_range = end - start > _LAZY_GAP_BATCH_CHARS
+    if long_range:
+        check()
+    heads = _collect_checked(map(_CAPTURED_SPAN, head_finder.finditer(content, start, end)), check)
+    if len(heads) <= _LAZY_GAP_DIRECT_HEADS:
+        head_starts = _lazy_gap_direct_heads(
+            heads, steps, content, end, check if long_range else None
+        )
+    else:
+        head_starts = _lazy_gap_bulk_heads(heads, steps, content, start, end, check)
+    floor = start
+    for head_start in head_starts:
+        if head_start < floor:
+            continue
+        check()
+        match = original.match(content, head_start, end)
+        if match is None:
+            raise _StaticResourceLimitError(LedgerReason.RULES_UNAVAILABLE, {})
+        floor = match.end()
+        yield match
+
+
+def _collect_checked[T](items: Iterator[T], check: Callable[[], None]) -> list[T]:
+    """Collect items, checking the allowance after each full chunk."""
+    collected: list[T] = []
+    while True:
+        chunk = list(islice(items, _LAZY_GAP_CHECK_ITEMS))
+        collected += chunk
+        if len(chunk) < _LAZY_GAP_CHECK_ITEMS:
+            return collected
+        check()
+
+
+def _lazy_gap_direct_heads(
+    heads: list[tuple[int, int]],
+    steps: tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...],
+    content: str,
+    end: int,
+    check: Callable[[], None] | None,
+) -> list[int]:
+    """Return the starts of heads that reach every anchor before a stopper.
+
+    Heads take each step in position order, and a found anchor or stopper is
+    reused until a head passes it, so each step searches any text only once.
+    """
+    if not heads:
+        return []
+    if len(heads) == 1:
+        # A short paragraph usually has one head; skip the shared-search bookkeeping.
+        head_start, position = heads[0]
+        for stop, anchor_finder in steps:
+            if check is not None:
+                check()
+            anchor = anchor_finder.search(content, position, end)
+            if anchor is None:
+                return []
+            if stop is not None:
+                boundary = stop.search(content, position, end)
+                if boundary is not None and boundary.start() < anchor.start():
+                    return []
+            position = anchor.end(1)
+        return [head_start]
+    candidates = sorted(heads, key=_SPAN_END)
+    for stop, anchor_finder in steps:
+        if check is not None:
+            check()
+        advanced: list[tuple[int, int]] = []
+        anchor_start = anchor_end = boundary_start = -1
+        for head_start, position in candidates:
+            if anchor_start < position:
+                anchor = anchor_finder.search(content, position, end)
+                if anchor is None:
+                    break
+                anchor_start, anchor_end = anchor.span(1)
+            if stop is not None and boundary_start < position:
+                boundary = stop.search(content, position, end)
+                boundary_start = end + 1 if boundary is None else boundary.start()
+            # A gap cannot cross a stopper that begins before the anchor.
+            if stop is None or boundary_start >= anchor_start:
+                advanced.append((head_start, anchor_end))
+        candidates = sorted(advanced, key=_SPAN_END)
+    return sorted(map(_SPAN_START, candidates))
+
+
+def _lazy_gap_bulk_heads(
+    heads: list[tuple[int, int]],
+    steps: tuple[tuple[re.Pattern[str] | None, re.Pattern[str]], ...],
+    content: str,
+    start: int,
+    end: int,
+    check: Callable[[], None],
+) -> list[int]:
+    """Return the starts of heads that reach every anchor before a stopper.
+
+    Each step collects its anchor and stopper positions once, and the heads
+    walk them in order with forward-only cursors. Head positions only grow
+    when no head or anchor that feeds a later step ends inside an earlier
+    occurrence of itself, as in every registered rule. Any other order stays
+    exact: a cursor that would move back is found again by bisection.
+    """
+    head_starts = list(map(_SPAN_START, heads))
+    positions = list(map(_SPAN_END, heads))
+    # Sentinels order a missing boundary after any anchor and before a missing anchor.
+    no_boundary, no_anchor = end + 1, end + 2
+    # Steps often share a stopper, such as the line feed of a gap without DOTALL.
+    stop_positions: dict[re.Pattern[str], list[int]] = {}
+    for stop, anchor_finder in steps:
+        if not head_starts:
+            break
+        check()
+        anchors = _collect_checked(
+            map(_CAPTURED_SPAN, anchor_finder.finditer(content, start, end)), check
+        )
+        anchor_starts = [*map(_SPAN_START, anchors), no_anchor]
+        anchor_ends = [*map(_SPAN_END, anchors), no_anchor]
+        boundaries = [no_boundary]
+        if stop is not None:
+            cached = stop_positions.get(stop)
+            if cached is None:
+                cached = stop_positions[stop] = [
+                    *_collect_checked(map(_MATCH_START, stop.finditer(content, start, end)), check),
+                    no_boundary,
+                ]
+            boundaries = cached
+        kept_starts: list[int] = []
+        kept_positions: list[int] = []
+        anchor_index = boundary_index = 0
+        previous = start
+        for count, (head_start, position) in enumerate(zip(head_starts, positions, strict=True), 1):
+            if not count % _LAZY_GAP_CHECK_ITEMS:
+                check()
+            if position < previous:
+                anchor_index = bisect_left(anchor_starts, position)
+                boundary_index = bisect_left(boundaries, position)
+            previous = position
+            while anchor_starts[anchor_index] < position:
+                anchor_index += 1
+            while boundaries[boundary_index] < position:
+                boundary_index += 1
+            # A gap cannot cross a stopper that begins before the anchor.
+            if boundaries[boundary_index] >= anchor_starts[anchor_index]:
+                kept_starts.append(head_start)
+                kept_positions.append(anchor_ends[anchor_index])
+        head_starts, positions = kept_starts, kept_positions
+    return head_starts
+
+
+def _uses_linear_matcher(pattern: re.Pattern[str]) -> bool:
+    return not pattern.flags & re.VERBOSE and (
+        pattern.pattern in _LINEAR_COMMAND_PATTERNS or pattern.pattern in _LAZY_GAP_RULES
+    )
+
+
+def _linear_matches(
+    original: re.Pattern[str],
+    content: str,
+    start: int,
+    end: int,
+    allowance: _PatternAllowance,
+) -> Iterator[re.Match[str]]:
+    if original.pattern in _LAZY_GAP_RULES:
+        return _lazy_gap_matches(
+            original, content, start, end, allowance, _ACTIVE_FINDING_BUDGET.get()
+        )
+    return _linear_command_matches(original, content, start, end)
+
+
+@dataclass
+class _PatternAllowance:
+    seconds: float = 0.0
+    limit: float = field(default_factory=lambda: _STATIC_PATTERN_SECONDS)
+    # Thread CPU time when the current timed match began, so a matcher can
+    # count the work that has not been added to ``seconds`` yet.
+    running_since: float | None = None
+
+    def check(self) -> None:
+        seconds = self.seconds
+        if self.running_since is not None:
+            seconds += max(0.0, time.thread_time() - self.running_since)
+        if seconds >= self.limit:
+            raise _StaticResourceLimitError(
+                LedgerReason.RUNTIME_LIMIT,
+                {"observed_seconds": seconds, "limit_seconds": self.limit},
+            )
+
+
+def _iter_pattern_matches(
+    original: re.Pattern[str],
+    compiled: regex.Pattern[str] | None,
+    content: str,
+    start: int,
+    end: int,
+    allowance: _PatternAllowance,
+    budget: _FindingBudget | None,
+) -> Iterator[re.Match[str]]:
+    linear_matches = (
+        _linear_matches(original, content, start, end, allowance) if compiled is None else None
+    )
+    skip_empty = False
+    try:
+        while True:
+            if budget is not None:
+                budget.check_runtime()
+                allowance.limit = min(
+                    allowance.limit,
+                    allowance.seconds + max(0.0, budget.deadline - budget.clock()),
+                )
+            timeout = allowance.limit - allowance.seconds
+            if timeout <= 0:
+                raise TimeoutError
+            # regex's iterator timer includes CPU used by the caller between
+            # yields. Restart it while retaining one cumulative matching budget;
+            # the artifact deadline separately bounds caller work.
+            started_at = allowance.running_since = time.thread_time()
+            expired = False
+            try:
+                if linear_matches is not None:
+                    match = next(linear_matches, None)
+                else:
+                    assert compiled is not None
+                    matches = compiled.finditer(
+                        content,
+                        start,
+                        len(content) if end is None else end,
+                        timeout=timeout,
+                        concurrent=False,
+                    )
+                    if skip_empty:
+                        # Replay the previous empty match so the native iterator
+                        # can still return a nonempty match at the same position.
+                        next(matches, None)
+                    match = next(matches, None)
+            except TimeoutError:
+                expired = True
+            finally:
+                allowance.seconds += max(0.0, time.thread_time() - started_at)
+                allowance.running_since = None
+            if budget is not None:
+                budget.check_runtime()
+            if linear_matches is not None and allowance.seconds >= allowance.limit:
+                raise TimeoutError
+            if expired:
+                # The engine counts all process CPU. Retry within this thread's
+                # allowance; sustained contention can still exhaust it through
+                # repeated searches that make no retained progress.
+                continue
+            if match is None:
+                return
+            start = match.end()
+            skip_empty = match.start() == start
+            yield cast(re.Match[str], match)
+    except TimeoutError as exc:
+        raise _StaticResourceLimitError(
+            LedgerReason.RUNTIME_LIMIT,
+            {
+                "observed_seconds": allowance.seconds,
+                "limit_seconds": allowance.limit,
+            },
+        ) from exc
+
+
+def iter_pattern_matches(
+    pattern: str | re.Pattern[str],
+    content: str,
+    flags: int = 0,
+    *,
+    start: int = 0,
+    end: int | None = None,
+) -> Iterator[re.Match[str]]:
+    """Interrupt a single pattern search and retain the runner's partial evidence."""
+    budget = _ACTIVE_FINDING_BUDGET.get()
+    if budget is not None:
+        budget.check_runtime()
+    original = re.compile(pattern, flags)
+    compiled = (
+        None
+        if _uses_linear_matcher(original)
+        else _timed_pattern(original.pattern, original.flags, content.isascii())
+    )
+    yield from _iter_pattern_matches(
+        original,
+        compiled,
+        content,
+        start,
+        len(content) if end is None else end,
+        _PatternAllowance(),
+        budget,
+    )
+
+
 def iter_paragraph_matches(
     pattern: str | re.Pattern[str], content: str, flags: int = 0
 ) -> Iterator[re.Match[str]]:
-    """Match prose within paragraphs; executable and structured rules use finditer."""
-    regex = re.compile(pattern, flags)
+    """Match prose ranges with one matching allowance per rule and content window."""
     ranges = _paragraph_ranges(content)
     if not ranges:
-        yield from regex.finditer(content)
+        yield from iter_pattern_matches(pattern, content, flags)
         return
-    for start, end in ranges:
-        yield from regex.finditer(content, start, end)
+    budget = _ACTIVE_FINDING_BUDGET.get()
+    if budget is not None:
+        budget.check_runtime()
+    original = re.compile(pattern, flags)
+    linear = _uses_linear_matcher(original)
+    compiled = (
+        None if linear else _timed_pattern(original.pattern, original.flags, content.isascii())
+    )
+    lazy_gap = linear and original.pattern in _LAZY_GAP_RULES
+    allowance = _PatternAllowance()
+    cursor = 0
+    while cursor < len(ranges):
+        if budget is not None:
+            budget.check_runtime()
+        allowance.check()
+        start, end = ranges[cursor]
+        if lazy_gap and 8 < end - start <= _LAZY_GAP_BATCH_CHARS:
+            # The lazy-gap matcher is linear, but a timed match loop per short
+            # paragraph would cost more than matching it. Match up to 128 short
+            # paragraphs per timer and check the allowance after each
+            # _LAZY_GAP_BATCH_CHARS characters. Each match is yielded as soon
+            # as it is found, so a later paragraph that runs out of allowance
+            # keeps the earlier ones, and the timer stops while the caller
+            # handles it.
+            if budget is not None:
+                allowance.limit = min(
+                    allowance.limit,
+                    allowance.seconds + max(0.0, budget.deadline - budget.clock()),
+                )
+            unchecked = 0
+            started_at = allowance.running_since = time.thread_time()
+            try:
+                for _ in range(128):
+                    for match in _lazy_gap_matches(original, content, start, end, allowance):
+                        allowance.seconds += max(0.0, time.thread_time() - started_at)
+                        allowance.running_since = None
+                        if budget is not None:
+                            budget.check_runtime()
+                        yield match
+                        started_at = allowance.running_since = time.thread_time()
+                    cursor += 1
+                    unchecked += end - start
+                    if cursor == len(ranges):
+                        break
+                    start, end = ranges[cursor]
+                    if not 8 < end - start <= _LAZY_GAP_BATCH_CHARS:
+                        break
+                    if unchecked >= _LAZY_GAP_BATCH_CHARS:
+                        if budget is not None:
+                            budget.check_runtime()
+                        allowance.check()
+                        unchecked = 0
+            finally:
+                if allowance.running_since is not None:
+                    allowance.seconds += max(0.0, time.thread_time() - started_at)
+                    allowance.running_since = None
+            allowance.check()
+            continue
+        if end - start > 8:
+            yield from _iter_pattern_matches(
+                original, compiled, content, start, end, allowance, budget
+            )
+            cursor += 1
+            continue
+        # At most eight characters per native search bounds backtracking in the
+        # trusted rule catalog. Batch these tiny ranges to avoid a timer/engine
+        # setup for each paragraph; collect before yielding to exclude caller CPU.
+        started_at = time.thread_time()
+        matches = []
+        for _ in range(128):
+            start, end = ranges[cursor]
+            if end - start > 8:
+                break
+            matches.extend(original.finditer(content, start, end))
+            cursor += 1
+            if cursor == len(ranges):
+                break
+        allowance.seconds += max(0.0, time.thread_time() - started_at)
+        # These matches are complete; yield them before the allowance check so
+        # a batch that ends over the allowance keeps its findings.
+        for match in matches:
+            if budget is not None:
+                budget.check_runtime()
+            yield match
+        allowance.check()
 
 
 def security_view_match_is_literal(content: str, start: int, end: int) -> bool:
@@ -384,7 +1250,14 @@ def security_view_match_is_literal(content: str, start: int, end: int) -> bool:
     return source_text[source_start:source_end] == content[start:end]
 
 
-def _advance_markdown_fence(active: tuple[str, int] | None, line: str) -> tuple[str, int] | None:
+def _fence_info(opening: re.Match[str]) -> str:
+    """Return an opening fence's info string, such as ``gitignore`` or ``bash``."""
+    return opening.string[opening.end(1) :].strip()
+
+
+def _advance_markdown_fence(
+    active: tuple[str, int, str] | None, line: str
+) -> tuple[str, int, str] | None:
     stripped = line.rstrip(LINE_BREAK_CHARS)
     closing = MARKDOWN_FENCE_CLOSE.fullmatch(stripped)
     if active is not None:
@@ -394,16 +1267,16 @@ def _advance_markdown_fence(active: tuple[str, int] | None, line: str) -> tuple[
     opening = MARKDOWN_FENCE_OPEN.fullmatch(stripped)
     if opening:
         marker = opening.group(1)
-        return marker[0], len(marker)
+        return marker[0], len(marker), _fence_info(opening)
     return None
 
 
 def _markdown_fence_states(
     content: str, offsets: tuple[int, ...]
-) -> tuple[dict[int, tuple[str, int] | None], dict[int, tuple[str, int, str, int, int]]]:
-    states: dict[int, tuple[str, int] | None] = {}
-    transitions: dict[int, tuple[str, int, str, int, int]] = {}
-    active: tuple[str, int] | None = None
+) -> tuple[dict[int, tuple[str, int, str] | None], dict[int, tuple[str, int, str, int, int, str]]]:
+    states: dict[int, tuple[str, int, str] | None] = {}
+    transitions: dict[int, tuple[str, int, str, int, int, str]] = {}
+    active: tuple[str, int, str] | None = None
     offset_index = 0
     content_offset = 0
     for line in content.splitlines(keepends=True):
@@ -418,7 +1291,14 @@ def _markdown_fence_states(
             if offset > content_offset:
                 if active is None and opening is not None:
                     marker = opening.group(1)
-                    transitions[offset] = (marker[0], len(marker), "open", line_end, content_offset)
+                    transitions[offset] = (
+                        marker[0],
+                        len(marker),
+                        "open",
+                        line_end,
+                        content_offset,
+                        _fence_info(opening),
+                    )
                 elif (
                     active is not None
                     and closing is not None
@@ -432,6 +1312,7 @@ def _markdown_fence_states(
                         "close",
                         line_end,
                         content_offset,
+                        active[2],
                     )
             offset_index += 1
         if not complete:
@@ -445,6 +1326,55 @@ def _markdown_fence_states(
         states[offsets[offset_index]] = active
         offset_index += 1
     return states, transitions
+
+
+_WindowSecurityViewBuilder = Callable[[str, Callable[[], None]], tuple[SecurityTextView, ...]]
+# Cap copied maps at the size of one raw window's offset map.
+_MAX_SHARED_WINDOW_OFFSET_BYTES = SECURITY_VIEW_WINDOW_CHARS * array("I").itemsize
+
+
+def _share_single_window_security_views() -> _WindowSecurityViewBuilder:
+    """Reuse an exact window's completed views between the two artifact passes."""
+    saved: tuple[str, tuple[SecurityTextView, ...]] | None = None
+
+    def build(text: str, check_runtime: Callable[[], None]) -> tuple[SecurityTextView, ...]:
+        nonlocal saved
+        if saved is not None:
+            check_runtime()
+            saved_text, saved_views = saved
+            saved = None
+            if text == saved_text:
+                check_runtime()
+                return saved_views
+            return security_text_views(text, check_runtime=check_runtime)
+
+        views = security_text_views(text, check_runtime=check_runtime)
+        offset_bytes = sum(
+            len(offsets) * offsets.itemsize
+            for view in views
+            for offsets in (view.source_offsets, view.source_end_offsets)
+            if offsets is not None
+        )
+        if offset_bytes > _MAX_SHARED_WINDOW_OFFSET_BYTES:
+            return views
+        # Give each pass its own offset arrays even though the view is frozen.
+        saved_views = tuple(
+            replace(
+                view,
+                source_offsets=view.source_offsets[:] if view.source_offsets is not None else None,
+                source_end_offsets=(
+                    view.source_end_offsets[:] if view.source_end_offsets is not None else None
+                ),
+            )
+            if view.source_offsets is not None or view.source_end_offsets is not None
+            else view
+            for view in views
+        )
+        check_runtime()
+        saved = (text, saved_views)
+        return views
+
+    return build
 
 
 def _window_view_with_markdown_context(
@@ -504,19 +1434,24 @@ def _markdown_context_prefix(
     content: str,
     window_start: int,
     window_end: int,
-    fence_states: dict[int, tuple[str, int] | None],
-    fence_transitions: dict[int, tuple[str, int, str, int, int]],
+    fence_states: dict[int, tuple[str, int, str] | None],
+    fence_transitions: dict[int, tuple[str, int, str, int, int, str]],
 ) -> str:
-    """Return synthetic fence context for one window that starts mid-document."""
+    """Return synthetic fence context for one window that starts mid-document.
+
+    The rebuilt opening line keeps the fence's info string, so analyzers that
+    depend on the fence language (for example PE3 ignore-list fences) see the
+    same block in every window.
+    """
     fence = fence_states.get(window_start)
     transition = fence_transitions.get(window_start)
     if transition is not None and transition[2] == "close" and transition[3] <= window_end:
         closing_prefix = content[transition[4] : window_start]
-        return transition[0] * transition[1] + "\n" + closing_prefix
+        return transition[0] * transition[1] + transition[5] + "\n" + closing_prefix
     if fence is not None:
-        return fence[0] * fence[1] + "\n"
+        return fence[0] * fence[1] + fence[2] + "\n"
     if transition is not None and transition[3] <= window_end:
-        return transition[0] * transition[1] + "\n"
+        return transition[0] * transition[1] + transition[5] + "\n"
     return ""
 
 
@@ -844,6 +1779,27 @@ class _StaticScanMetrics(dict[str, int | float]):
     fully_scanned_aggregate_overflow: bool = False
     parser_diagnostic: StaticParserDiagnostic | None = None
     inspection_notices: tuple[tuple[int, int], ...] = ()
+    pattern_limits: tuple[_StaticResourceLimitError, ...] = ()
+
+
+def _parser_source_type(path: str, file_type: str, module: object) -> str:
+    # Finding applicability keeps its established inventory type.
+    if file_type != "other":
+        return file_type
+    lower_path = path.lower()
+    if lower_path.endswith(".rst") and getattr(module, "USES_RST_SOURCE_TYPE", False) is True:
+        return "rst"
+    if (
+        lower_path.endswith((".bat", ".cmd"))
+        and getattr(module, "USES_BATCH_SOURCE_TYPE", False) is True
+    ):
+        return "batch"
+    return {
+        "jsx": "javascript",
+        "tsx": "tsx",
+        "mts": "typescript",
+        "cts": "typescript",
+    }.get(lower_path.rsplit(".", 1)[-1], file_type)
 
 
 def _bounded_parser_incomplete(
@@ -859,7 +1815,10 @@ def _bounded_parser_incomplete(
     python_import_bounds: PythonImportBounds | None = None,
     prepared_analysis: object | None = None,
 ) -> bool:
-    kwargs = {"file_type": file_type, "complete_context": complete_context}
+    kwargs = {
+        "file_type": _parser_source_type(path, file_type, module),
+        "complete_context": complete_context,
+    }
     if vars(module).get("USES_PREPARED_PARSER_ANALYSIS") is True:
         kwargs.update(
             prepared_analysis=prepared_analysis,
@@ -870,6 +1829,9 @@ def _bounded_parser_incomplete(
             path, view.text, check
         )
         kwargs["python_stdlib_check"] = python_import_bounds.allows_stdlib
+        kwargs["python_docstring_check"] = lambda check: (
+            python_import_bounds.allows_isolated_docstrings(path, view.text, check)
+        )
     detailed_hook = _explicit_analysis_hook(module, "bounded_parse_diagnostic")
     if detailed_hook is not None:
         diagnostic = detailed_hook(view.text, check_runtime, **kwargs)
@@ -939,6 +1901,7 @@ class _FindingBudget:
     created_findings: int = 0
     emitted_findings: int = 0
     current_created: list[AnalyzerFinding] = field(default_factory=list)
+    parent: _FindingBudget | None = None
 
     def _runtime_metrics(self, now: float) -> dict[str, int | float]:
         return {
@@ -970,6 +1933,8 @@ class _FindingBudget:
                     "limit_findings": self.max_findings,
                 },
             )
+        if self.parent is not None:
+            self.parent.observe_creation(finding)
         self.current_created.append(finding)
 
     def observe_emission(self) -> None:
@@ -1000,8 +1965,8 @@ class _WindowSourceContext:
     """Shared whole-artifact coordinates for marker and raw window scans."""
 
     line_starts: tuple[int, ...]
-    fence_states: dict[int, tuple[str, int] | None]
-    fence_transitions: dict[int, tuple[str, int, str, int, int]]
+    fence_states: dict[int, tuple[str, int, str] | None]
+    fence_transitions: dict[int, tuple[str, int, str, int, int, str]]
 
 
 @dataclass
@@ -1038,6 +2003,88 @@ class _OccurrenceColumnResolver:
             return
         finding.location.start_column = match_start - line_start
         self.next_offsets[key] = match_start + max(1, len(finding.matched_text))
+
+
+@dataclass
+class _CompleteSourceCache:
+    """Lazily bind bundled source text to complete immutable cached bytes.
+
+    Only the original artifact scan receives this context. Validation runs under
+    its deadline and is shared across subsequent artifacts in the same node.
+    Missing inventory or lossy/provider-transformed text cannot prove a source.
+    """
+
+    text: Mapping[str, str]
+    raw: Mapping[str, bytes] | None
+    inventory: object
+    only_planned_path: str | None = None
+    _validated: Mapping[str, str] | None = None
+
+    def is_sole_original(self, path: str, content: str, check_runtime: Callable[[], None]) -> bool:
+        # A validated subset does not establish an absence of other callers.
+        return (
+            self.only_planned_path == path
+            and isinstance(self.inventory, list)
+            and len(self.inventory) == len(self.text) == 1
+            and self.raw is not None
+            and len(self.raw) == 1
+            and self.validated(check_runtime).get(path) == content
+        )
+
+    def validated(self, check_runtime: Callable[[], None]) -> Mapping[str, str]:
+        check_runtime()
+        if self._validated is not None:
+            return self._validated
+        sources: dict[str, str] = {}
+        if not isinstance(self.inventory, list) or self.raw is None:
+            self._validated = MappingProxyType(sources)
+            return self._validated
+        # Match the bounded discovery inventory; do not silently trust a prefix
+        # when a hand-built state exceeds its contract.
+        if len(self.inventory) > 10_000:
+            self._validated = MappingProxyType(sources)
+            return self._validated
+        # An interrupted validation must not retry the same whole bundle on
+        # every subsequent shell artifact or expose a validated prefix.
+        self._validated = MappingProxyType({})
+        seen: set[str] = set()
+        for item in self.inventory:
+            check_runtime()
+            if not isinstance(item, dict) or not isinstance(path := item.get("path"), str):
+                continue
+            if path in seen:
+                sources.pop(path, None)
+                continue
+            seen.add(path)
+            content = self.text.get(path)
+            data = self.raw.get(path)
+            if (
+                not isinstance(content, str)
+                or not isinstance(data, bytes)
+                or len(content) > MAX_FILE_CHARS
+                or len(data) > 4 * MAX_FILE_CHARS
+                or item.get("content_kind") != ContentKind.TEXT
+                or item.get("disposition") != ArtifactDisposition.ANALYZED
+                or item.get("decodable") is not True
+                or item.get("contains_nul") is not False
+                or item.get("readable_binary")
+                or "inspected_members" in item
+                or item.get("reason")
+                or type(item.get("size_bytes")) is not int
+                or item["size_bytes"] != len(data)
+                or b"\x00" in data
+            ):
+                continue
+            try:
+                matches = data.decode("utf-8") == content
+            except UnicodeDecodeError:
+                matches = False
+            check_runtime()
+            if matches:
+                sources[path] = content
+        check_runtime()
+        self._validated = MappingProxyType(sources)
+        return self._validated
 
 
 def _build_window_source_context(
@@ -1130,6 +2177,7 @@ def _scan_path(
     prepared_analyses: Mapping[int, object] | None = None,
     source_view: SecurityTextView | None = None,
     analysis_method: str = "analyze",
+    preserve_created_on_limit: bool = True,
 ) -> tuple[list[Finding], _StaticResourceLimitError | None]:
     """Run pattern modules with construction, emission, and runtime guards."""
     findings: list[Finding] = []
@@ -1157,6 +2205,7 @@ def _scan_path(
         module_finding_start = len(findings)
         occurrence_columns = _OccurrenceColumnResolver(content, line_starts)
         finding_budget.begin_module()
+        budget_token = _ACTIVE_FINDING_BUDGET.set(finding_budget)
         try:
             with observe_analyzer_findings(finding_budget.observe_creation):
                 prepared = (prepared_analyses or {}).get(id(module))
@@ -1166,6 +2215,11 @@ def _scan_path(
                         file_path=path,
                         file_type=module_file_type,
                         source_view=source_view or SecurityTextView("raw", content),
+                        **(
+                            {"finding_budget": finding_budget}
+                            if analysis_method == "analyze_source_commands"
+                            else {}
+                        ),
                     )
                 else:
                     analyze_kwargs: dict[str, object] = {
@@ -1195,10 +2249,26 @@ def _scan_path(
                     if converted is not None:
                         findings.append(converted)
         except _StaticResourceLimitError as exc:
+            if analysis_method == "analyze_source_commands" and prepared is not None:
+                diagnostic = getattr(prepared, "parser_diagnostic", None)
+                if (
+                    isinstance(diagnostic, StaticParserDiagnostic)
+                    and getattr(exc.metrics, "parser_diagnostic", None) is None
+                ):
+                    if not isinstance(exc.metrics, _StaticScanMetrics):
+                        exc.metrics = _StaticScanMetrics(exc.metrics)
+                    exc.metrics.parser_diagnostic = diagnostic
+                # Only already-mapped consumer evidence may survive an expired
+                # child scan or emission check; child-local coordinates cannot.
+                for finding in prepared.retained_source_findings():
+                    if finding_budget.emitted_findings >= finding_budget.max_findings:
+                        break
+                    finding_budget.emitted_findings += 1
+                    findings.append(finding)
             # A list-building module may be interrupted before it can return.
             # Preserve the bounded prefix it constructed so high-severity
             # evidence is not discarded merely because the output ceiling hit.
-            if len(findings) == module_finding_start:
+            if preserve_created_on_limit and len(findings) == module_finding_start:
                 for af in finding_budget.current_created:
                     if finding_budget.emitted_findings >= finding_budget.max_findings:
                         break
@@ -1215,6 +2285,8 @@ def _scan_path(
                     if converted is not None:
                         findings.append(converted)
             return findings, exc
+        finally:
+            _ACTIVE_FINDING_BUDGET.reset(budget_token)
     return findings, None
 
 
@@ -2250,6 +3322,7 @@ def _scan_declared_marker_views(
     owned_starts: tuple[int, ...],
     raw_starts: tuple[int, ...],
     source_context: _WindowSourceContext,
+    security_views_for_window: _WindowSecurityViewBuilder,
     python_source: bool,
     defer_projected_output_limit: bool,
     complete_context: bool,
@@ -2327,7 +3400,7 @@ def _scan_declared_marker_views(
         _shell_quoted_candidate_limits(content, check_runtime, quote_closers=closers)
         return closers
 
-    source_strings = (
+    source_strings: PythonStringClosers | StructuredStringClosers | ShellStringClosers = (
         PythonStringClosers(content, check_runtime)
         if file_type == "python"
         else StructuredStringClosers(
@@ -2337,6 +3410,16 @@ def _scan_declared_marker_views(
             shell_quote_closers=shell_quote_closers if file_type == "shell" else None,
         )
     )
+    if file_type == "shell":
+        from . import static_patterns_tool_misuse as shell_parser
+
+        source_strings = ShellStringClosers(
+            content,
+            shell_parser._next_shell_invocation_word,
+            shell_parser._static_heredoc_header,
+            shell_parser._skip_static_heredoc_bodies,
+            check_runtime,
+        )
 
     for owned_start, raw_start in zip(owned_starts, raw_starts, strict=True):
         check_runtime()
@@ -2356,10 +3439,7 @@ def _scan_declared_marker_views(
         check_runtime()
         full_views = tuple(
             _window_view_with_markdown_context(full_view, len(context_prefix))
-            for full_view in security_text_views(
-                context_prefix + raw_window,
-                check_runtime=check_runtime,
-            )
+            for full_view in security_views_for_window(context_prefix + raw_window, check_runtime)
         )
         if json_ownership is not None and json_ownership.decoded is not None:
             full_views += json_ownership.decoded.window_views(
@@ -2371,7 +3451,7 @@ def _scan_declared_marker_views(
         across_security_views = len(full_views) > 1
         check_runtime()
         # View offsets are window-relative. Synthetic Markdown fence context
-        # never occurs for Python, but it would not map onto module offsets.
+        # never occurs for source files, but it would not map onto source offsets.
         string_closer = (
             None
             if context_prefix
@@ -2433,6 +3513,7 @@ def _scan_declared_marker_views(
                         started_at=finding_budget.started_at,
                         deadline=finding_budget.deadline,
                         clock=finding_budget.clock,
+                        parent=finding_budget.parent,
                     )
                     view_findings, resource_limit = _scan_view_windows(
                         path,
@@ -2555,16 +3636,23 @@ def _scan_all_views_detailed(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
+    source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
+    _parent_budget: _FindingBudget | None = None,
     python_import_bounds: PythonImportBounds | None = None,
 ) -> tuple[list[Finding], LedgerReason | None, dict[str, int | float]]:
     """Retain first parser evidence alongside every existing terminal scan result."""
     diagnostics: list[StaticParserDiagnostic] = []
     notices: list[tuple[int, int]] = []
+    pattern_limits = _DEFERRED_PATTERN_LIMITS.get()
+    if pattern_limits is None:
+        pattern_limits = []
+    limit_token = _DEFERRED_PATTERN_LIMITS.set(pattern_limits)
 
     def with_diagnostic(metrics: dict[str, int | float]) -> dict[str, int | float]:
-        if not diagnostics and not notices:
+        if not diagnostics and not notices and not pattern_limits:
             return metrics
         enriched = _StaticScanMetrics(metrics)
         enriched.fully_scanned_aggregate_overflow = getattr(
@@ -2572,6 +3660,7 @@ def _scan_all_views_detailed(
         )
         enriched.parser_diagnostic = diagnostics[0] if diagnostics else None
         enriched.inspection_notices = tuple(notices)
+        enriched.pattern_limits = tuple(pattern_limits)
         return enriched
 
     try:
@@ -2585,8 +3674,11 @@ def _scan_all_views_detailed(
             started_at=started_at,
             python_ast=python_ast,
             python_source=python_source,
+            source_classification=source_classification,
             readable_binary=readable_binary,
+            source_cache=source_cache,
             _oms_projected=_oms_projected,
+            _parent_budget=_parent_budget,
             python_import_bounds=python_import_bounds,
             parser_diagnostics=diagnostics,
             inspection_notices=notices,
@@ -2594,6 +3686,8 @@ def _scan_all_views_detailed(
     except _StaticResourceLimitError as exc:
         exc.metrics = with_diagnostic(exc.metrics)
         raise
+    finally:
+        _DEFERRED_PATTERN_LIMITS.reset(limit_token)
     return findings, reason, with_diagnostic(metrics)
 
 
@@ -2608,14 +3702,26 @@ def _scan_all_views_with_parser_diagnostics(
     started_at: float | None = None,
     python_ast: ParsedPythonFile | None = None,
     python_source: bool | None = None,
+    source_classification: PythonSourceClassification | None = None,
     readable_binary: bool = False,
+    source_cache: _CompleteSourceCache | None = None,
     _oms_projected: bool = False,
+    _parent_budget: _FindingBudget | None = None,
     python_import_bounds: PythonImportBounds | None = None,
     parser_diagnostics: list[StaticParserDiagnostic],
     inspection_notices: list[tuple[int, int]],
 ) -> tuple[list[Finding], LedgerReason | None, dict[str, int | float]]:
     """Scan bounded raw windows and return any limit with observed/limit metrics."""
-    started_at = time.monotonic() if started_at is None else started_at
+    clock = time.monotonic if _parent_budget is None else _parent_budget.clock
+    if _parent_budget is not None:
+        started_at = _parent_budget.started_at
+        timeout_seconds = _parent_budget.deadline - started_at
+        max_findings = min(
+            max_findings,
+            max(0, _parent_budget.max_findings - _parent_budget.created_findings),
+            max(0, _parent_budget.max_findings - _parent_budget.emitted_findings),
+        )
+    started_at = clock() if started_at is None else started_at
     if readable_binary:
         modules = [
             module
@@ -2639,6 +3745,7 @@ def _scan_all_views_with_parser_diagnostics(
             timeout_seconds=timeout_seconds,
             started_at=started_at,
             python_source=False,
+            _parent_budget=_parent_budget,
             python_import_bounds=python_import_bounds,
         )
         findings = [
@@ -2667,7 +3774,7 @@ def _scan_all_views_with_parser_diagnostics(
     runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
     if timeout_seconds is not None:
         runtime_limit = min(runtime_limit, max(0.0, timeout_seconds))
-    now = time.monotonic()
+    now = clock()
     if now >= started_at + runtime_limit:
         return (
             [],
@@ -2689,6 +3796,7 @@ def _scan_all_views_with_parser_diagnostics(
             started_at=started_at,
             # This view is derived JSON metadata, not a Python execution surface.
             python_source=False,
+            _parent_budget=_parent_budget,
             _oms_projected=True,
             python_import_bounds=python_import_bounds,
         )
@@ -2704,17 +3812,27 @@ def _scan_all_views_with_parser_diagnostics(
         if isinstance(diagnostic, StaticParserDiagnostic):
             parser_diagnostics.append(diagnostic.enclosed(0, len(content)))
         return findings, reason, metrics
-    # Decode ownership uses JSON grammar; rule applicability retains the carrier
-    # type so opaque and unknown bundle fields keep their original security checks.
-    parser_file_type = "json" if _oms_projected else _infer_file_type(path)
     ast_modules = [module for module in pattern_modules if _uses_python_ast(module)]
     lexical_modules = [module for module in pattern_modules if not _uses_python_ast(module)]
     if python_source is None:
-        python_source = (
-            may_be_python_source(path, content)
-            if _requires_python_source_type(pattern_modules)
-            else False
-        )
+        if source_classification is None:
+            source_classification = (
+                resolve_python_source_classification(path, content)
+                if _requires_python_source_type(pattern_modules)
+                else PythonSourceClassification.NON_PYTHON
+            )
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
+    # Use definite Python classification for extensionless launchers. Files
+    # with a suffix retain their parser grammar, and OMS metadata uses JSON.
+    parser_type_override = None
+    if _oms_projected:
+        parser_type_override = "json"
+    elif (
+        source_classification is PythonSourceClassification.PYTHON
+        and not os.path.splitext(path.replace("\\", "/"))[1]
+    ):
+        parser_type_override = "python"
+    parser_file_type = parser_type_override or _infer_file_type(path)
     python_ast_eligible = python_source and len(content) <= MAX_FILE_CHARS
     if python_ast_eligible and _requires_python_ast(pattern_modules) and python_ast is None:
         python_ast = get_python_ast(python_ast_cache_key, content, path)
@@ -2734,7 +3852,8 @@ def _scan_all_views_with_parser_diagnostics(
         max_findings=max(0, max_findings),
         started_at=started_at,
         deadline=deadline,
-        clock=time.monotonic,
+        clock=clock,
+        parent=_parent_budget,
     )
     marker_projection_limited = False
     coalesce_hook = (
@@ -2759,7 +3878,9 @@ def _scan_all_views_with_parser_diagnostics(
     raw_starts: tuple[int, ...] = ()
     source_context: _WindowSourceContext | None = None
     whole_artifact_window = False
+    security_views_for_window: _WindowSecurityViewBuilder = security_text_views
     prepared_analyses: dict[int, object] = {}
+    prepared_sources: dict[int, object] = {}
     parser_analyses: dict[int, object] = {}
     json_ownership: JSONSourceOwnership | None = None
     deferred_output_limit: _StaticResourceLimitError | None = None
@@ -2839,6 +3960,8 @@ def _scan_all_views_with_parser_diagnostics(
             for owned_start in marker_owned_starts
         )
         whole_artifact_window = len(content) <= SECURITY_VIEW_WINDOW_CHARS
+        if whole_artifact_window and len(marker_owned_starts) == 1:
+            security_views_for_window = _share_single_window_security_views()
         raw_owned_starts = (
             (0,)
             if whole_artifact_window
@@ -2852,7 +3975,8 @@ def _scan_all_views_with_parser_diagnostics(
             max_findings=max(0, max_findings),
             started_at=started_at,
             deadline=deadline,
-            clock=time.monotonic,
+            clock=clock,
+            parent=_parent_budget,
         )
         try:
             finding_budget.check_runtime()
@@ -2861,8 +3985,18 @@ def _scan_all_views_with_parser_diagnostics(
                 if prepare_parser is not None:
                     parser_analyses[id(module)] = prepare_parser(
                         content=content,
-                        file_type="json" if _oms_projected else _infer_file_type(path),
+                        file_type=_parser_source_type(path, parser_file_type, module),
                         check_runtime=finding_budget.check_runtime,
+                        **(
+                            {"sole_original_shell": True}
+                            if parser_file_type == "shell"
+                            and source_cache is not None
+                            and vars(module).get("USES_SOLE_ORIGINAL_SHELL") is True
+                            and source_cache.is_sole_original(
+                                path, content, finding_budget.check_runtime
+                            )
+                            else {}
+                        ),
                     )
                     finding_budget.check_runtime()
                 prepare = _explicit_analysis_hook(module, "prepare_analysis")
@@ -2930,6 +4064,7 @@ def _scan_all_views_with_parser_diagnostics(
                 owned_starts=marker_owned_starts,
                 raw_starts=marker_raw_starts,
                 source_context=source_context,
+                security_views_for_window=security_views_for_window,
                 python_source=python_source,
                 defer_projected_output_limit=coalesce is not None,
                 complete_context=whole_artifact_window,
@@ -2939,7 +4074,7 @@ def _scan_all_views_with_parser_diagnostics(
                 parser_diagnostics=parser_diagnostics,
                 python_import_bounds=python_import_bounds,
                 limited_source_offsets=limited_source_offsets,
-                parser_file_type="json" if _oms_projected else None,
+                parser_file_type=parser_type_override,
             )
             bounded_parse_limited = bounded_parse_limited or marker_bounded_parse_limited
         except _StaticResourceLimitError as exc:
@@ -2965,6 +4100,59 @@ def _scan_all_views_with_parser_diagnostics(
             if not defer_output_limit(resource_limit, scan_incomplete=True):
                 return limited_result(resource_limit)
 
+        # Bundled command sources are available only to this complete original
+        # artifact. Scan reconstructed commands before accepting their proof;
+        # a prior partial flag must not short-circuit these additional findings.
+        try:
+            if source_cache is not None and parser_file_type == "shell":
+                for module in modules_for_windows:
+                    prepare_source = _explicit_analysis_hook(module, "prepare_source_analysis")
+                    if prepare_source is None:
+                        continue
+                    sources = source_cache.validated(finding_budget.check_runtime)
+                    if sources.get(path) != content:
+                        continue
+                    from skillspector.shell_sources import ShellSourceContext
+
+                    finding_budget.begin_module()
+                    with observe_analyzer_findings(finding_budget.observe_creation):
+                        prepared = prepare_source(
+                            content=content,
+                            file_path=path,
+                            file_type="shell",
+                            source_context=ShellSourceContext(path, sources),
+                            check_runtime=finding_budget.check_runtime,
+                        )
+                    finding_budget.check_runtime()
+                    if prepared is None:
+                        continue
+                    source_findings, resource_limit = _scan_path(
+                        path,
+                        content,
+                        [module],
+                        finding_budget,
+                        python_source=False,
+                        prepared_analyses={id(module): prepared},
+                        analysis_method="analyze_source_commands",
+                        # Child findings are not parent-addressable until the
+                        # preparation explicitly yields their mapped version.
+                        preserve_created_on_limit=False,
+                    )
+                    unique_limit = _extend_unique_findings(
+                        findings,
+                        seen_findings,
+                        source_findings,
+                        max_findings=max_findings,
+                        coalesce=coalesce,
+                    )
+                    if unique_limit is not None:
+                        return limited_result(unique_limit)
+                    if resource_limit is not None:
+                        return limited_result(resource_limit)
+                    prepared_sources[id(module)] = prepared
+        except _StaticResourceLimitError as exc:
+            return limited_result(exc)
+
         # Window overlap cannot prove completeness for one shell command that
         # spans several otherwise ordinary windows. Run each module's bounded,
         # deadline-aware completeness hook once on the full artifact; ordinary
@@ -2972,6 +4160,32 @@ def _scan_all_views_with_parser_diagnostics(
         # first so any concrete reconstructed evidence survives a deadline.
         try:
             for module in modules_for_windows:
+                prepared_source = prepared_sources.get(id(module))
+                source_diagnostic = (
+                    _explicit_analysis_hook(prepared_source, "bounded_parse_diagnostic")
+                    if prepared_source is not None
+                    else None
+                )
+                source_exhaustion = (
+                    _explicit_analysis_hook(prepared_source, "has_bounded_parse_exhaustion")
+                    if prepared_source is not None
+                    else None
+                )
+                if source_diagnostic is not None or source_exhaustion is not None:
+                    finding_budget.check_runtime()
+                    if source_diagnostic is not None:
+                        diagnostic = source_diagnostic()
+                        source_limited = diagnostic is not None
+                        if (
+                            isinstance(diagnostic, StaticParserDiagnostic)
+                            and not parser_diagnostics
+                        ):
+                            parser_diagnostics.append(diagnostic)
+                    else:
+                        source_limited = bool(source_exhaustion())
+                    finding_budget.check_runtime()
+                    bounded_parse_limited = bounded_parse_limited or source_limited
+                    continue
                 exhaustion_hook = getattr(module, "has_bounded_parse_exhaustion", None)
                 if callable(exhaustion_hook):
                     finding_budget.check_runtime()
@@ -2988,6 +4202,34 @@ def _scan_all_views_with_parser_diagnostics(
                             prepared_analysis=parser_analyses.get(id(module)),
                         )
                     )
+            prior = parser_diagnostics[0] if parser_diagnostics else None
+            if (
+                parser_file_type == "shell"
+                and source_cache is not None
+                and (
+                    prior is None
+                    and not bounded_parse_limited
+                    or prior is not None
+                    and prior.cause == ParserCause.RUNTIME_DEPENDENT
+                    and prior.location_precision == "source_span"
+                )
+            ):
+                for module in modules_for_windows:
+                    extra = _explicit_analysis_hook(module, "sourced_callable_diagnostic")
+                    if extra is None:
+                        continue
+                    diagnostic = extra(
+                        path,
+                        content,
+                        source_cache.validated(finding_budget.check_runtime),
+                        finding_budget.check_runtime,
+                    )
+                    if isinstance(diagnostic, StaticParserDiagnostic) and (
+                        prior is None or diagnostic.start < prior.start
+                    ):
+                        parser_diagnostics.insert(0, diagnostic)
+                        bounded_parse_limited = True
+                        break
         except _StaticResourceLimitError as exc:
             return (
                 _deduplicate_view_findings(findings)[:max_findings],
@@ -3031,7 +4273,7 @@ def _scan_all_views_with_parser_diagnostics(
     if modules_for_windows:
         assert source_context is not None
         for owned_start, raw_start in zip(raw_owned_starts, raw_starts, strict=True):
-            now = time.monotonic()
+            now = clock()
             if now >= deadline:
                 return (
                     reconciled_prefix(),
@@ -3078,9 +4320,8 @@ def _scan_all_views_with_parser_diagnostics(
             try:
                 full_views = tuple(
                     _window_view_with_markdown_context(full_view, len(context_prefix))
-                    for full_view in security_text_views(
-                        context_prefix + raw_window,
-                        check_runtime=finding_budget.check_runtime,
+                    for full_view in security_views_for_window(
+                        context_prefix + raw_window, finding_budget.check_runtime
                     )
                 )
                 if json_ownership is not None and json_ownership.decoded is not None:
@@ -3157,6 +4398,7 @@ def _scan_all_views_with_parser_diagnostics(
                             started_at=started_at,
                             deadline=deadline,
                             clock=finding_budget.clock,
+                            parent=_parent_budget,
                         )
                         view_findings, resource_limit = _scan_view_windows(
                             path,
@@ -3322,6 +4564,7 @@ def _scan_all_views_with_parser_diagnostics(
                                 started_at=started_at,
                                 deadline=deadline,
                                 clock=finding_budget.clock,
+                                parent=_parent_budget,
                             )
                             view_findings, resource_limit = _scan_view_windows(
                                 path,
@@ -3388,6 +4631,7 @@ def _scan_all_views_with_parser_diagnostics(
                             started_at=started_at,
                             deadline=deadline,
                             clock=finding_budget.clock,
+                            parent=_parent_budget,
                         )
                         view_findings, resource_limit = _scan_view_windows(
                             path,
@@ -3535,6 +4779,20 @@ def _scan_all_views(
     return findings
 
 
+def _privilege_candidates(content: str, findings: list[Finding]) -> list[Finding]:
+    candidates = [f for f in findings if f.rule_id in {"PE5", "TM4"}]
+    if not candidates or _infer_file_type(candidates[0].file) not in {"markdown", "text"}:
+        return []
+    return (
+        candidates
+        if all(
+            marker in content
+            for marker in ("--privileged", "--pid", "securityContext", "docker", "apiVersion")
+        )
+        else []
+    )
+
+
 def _postprocess_path_findings(
     content: str,
     pattern_modules: list,
@@ -3543,8 +4801,70 @@ def _postprocess_path_findings(
     python_ast: ParsedPythonFile | None = None,
     started_at: float | None = None,
     timeout_seconds: float | None = None,
+    pattern_limits: list[_StaticResourceLimitError] | None = None,
 ) -> list[Finding]:
     """Let one analyzer family reconcile findings after every view has run."""
+    if candidates := _privilege_candidates(content, findings):
+        begin = time.monotonic() if started_at is None else started_at
+        limit = (
+            MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT if timeout_seconds is None else timeout_seconds
+        )
+        budget = _FindingBudget(len(findings), begin, begin + limit, time.monotonic)
+        try:
+            from skillspector.container_privilege import (
+                PrivilegeInspectionLimitError,
+                mark_privilege_evidence,
+            )
+
+            try:
+                replacements = mark_privilege_evidence(
+                    content,
+                    candidates,
+                    budget.check_runtime,
+                    MAX_FILE_CHARS,
+                    budget.deadline,
+                )
+                if replacements:
+                    from skillspector.nodes.analyzers.static_patterns_privilege_escalation import (
+                        confirmed_privileged_option,
+                    )
+
+                    lines = content.splitlines()
+                    findings = [
+                        confirmed_privileged_option(
+                            f.file,
+                            _infer_file_type(f.file),
+                            lines,
+                            f.start_line,
+                            replacements[f.finding_id],
+                        )
+                        if f.finding_id in replacements
+                        else f
+                        for f in findings
+                    ]
+                budget.check_runtime()
+            except PrivilegeInspectionLimitError as limit_error:
+                if pattern_limits is not None:
+                    pattern_limits.append(
+                        _StaticResourceLimitError(
+                            LedgerReason.STATIC_PARSE_LIMIT, limit_error.metrics
+                        )
+                    )
+        except (ImportError, ValueError, RecursionError, OverflowError):
+            if pattern_limits is not None:
+                pattern_limits.insert(
+                    0, _StaticResourceLimitError(LedgerReason.PRIVILEGE_PARSER_ERROR, {})
+                )
+        except TimeoutError:
+            if pattern_limits is not None:
+                pattern_limits.append(
+                    _StaticResourceLimitError(
+                        LedgerReason.RUNTIME_LIMIT, budget._runtime_metrics(time.monotonic())
+                    )
+                )
+        except _StaticResourceLimitError as runtime_error:
+            if pattern_limits is not None:
+                pattern_limits.append(runtime_error)
     hook = (
         _explicit_module_hook(pattern_modules[0], "postprocess_path_findings")
         if pattern_modules
@@ -3560,19 +4880,16 @@ def _postprocess_path_findings(
         pattern_modules
         and _explicit_module_hook(pattern_modules[0], "POSTPROCESS_USES_RUNTIME_BUDGET") is True
     )
-    if uses_python_ast or uses_runtime_budget:
-        kwargs: dict[str, object] = {}
-        if uses_python_ast:
-            kwargs["python_ast"] = python_ast
-        if uses_runtime_budget:
-            kwargs.update(
-                {
-                    "started_at": started_at,
-                    "timeout_seconds": timeout_seconds,
-                }
-            )
+    kwargs: dict[str, object] = {}
+    if uses_python_ast:
+        kwargs["python_ast"] = python_ast
+    if uses_runtime_budget:
+        kwargs.update({"started_at": started_at, "timeout_seconds": timeout_seconds})
+    token = _DEFERRED_PATTERN_LIMITS.set(pattern_limits)
+    try:
         return cast(list[Finding], hook(content, findings, **kwargs))
-    return cast(list[Finding], hook(content, findings))
+    finally:
+        _DEFERRED_PATTERN_LIMITS.reset(token)
 
 
 def _cleanup_expired_path_findings(
@@ -3632,6 +4949,12 @@ def run_static_patterns(
         and "!/" not in str(metadata.get("path", ""))
     }
     raw_inventory = state.get("artifact_inventory", [])
+    source_cache = _CompleteSourceCache(
+        file_cache,
+        raw_file_cache,
+        raw_inventory,
+        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+    )
     binary_paths = (
         {
             str(item.get("path", ""))
@@ -3676,7 +4999,7 @@ def run_static_patterns(
         shared_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
         if shared_remaining is not None and shared_remaining <= 0:
             break
-        python_source = False
+        source_classification = PythonSourceClassification.NON_PYTHON
         if needs_python_source:
             source_classification = resolve_python_source_classification(
                 path,
@@ -3684,10 +5007,10 @@ def run_static_patterns(
                 source_classifications=source_classifications,
                 raw_file_cache=raw_file_cache,
             )
-            python_source = source_classification is not PythonSourceClassification.NON_PYTHON
             current_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
             if current_remaining is not None and current_remaining <= 0:
                 break
+        python_source = source_classification is not PythonSourceClassification.NON_PYTHON
         python_ast = _python_ast_for_path(
             path,
             content,
@@ -3696,7 +5019,7 @@ def run_static_patterns(
             python_source=python_source,
         )
         path_limit = min(MAX_FINDINGS_PER_ARTIFACT, remaining)
-        path_findings, resource_limit, _ = _scan_all_views_detailed(
+        path_findings, resource_limit, resource_metrics = _scan_all_views_detailed(
             path,
             content,
             pattern_modules,
@@ -3705,8 +5028,9 @@ def run_static_patterns(
             timeout_seconds=shared_remaining,
             started_at=path_started_at,
             python_ast=python_ast,
-            python_source=python_source,
+            source_classification=source_classification,
             readable_binary=path in readable_binary_paths,
+            source_cache=source_cache,
             python_import_bounds=python_import_bounds,
         )
         runtime_limit = MAX_STATIC_ANALYSIS_SECONDS_PER_ARTIFACT
@@ -3716,6 +5040,7 @@ def run_static_patterns(
             resource_limit is LedgerReason.RUNTIME_LIMIT
             or time.monotonic() - path_started_at >= runtime_limit
         )
+        pattern_limits = list(getattr(resource_metrics, "pattern_limits", ()))
         if expired:
             path_findings = _cleanup_expired_path_findings(pattern_modules, path_findings)
         else:
@@ -3726,6 +5051,7 @@ def run_static_patterns(
                 python_ast=python_ast,
                 started_at=path_started_at,
                 timeout_seconds=runtime_limit,
+                pattern_limits=pattern_limits,
             )
             if time.monotonic() - path_started_at >= runtime_limit:
                 path_findings = _cleanup_expired_path_findings(
@@ -3773,6 +5099,12 @@ def run_static_patterns_with_ledger(
     events: list[InspectionLedgerEvent] = []
     notices: list[dict[str, object]] = []
     raw_inventory = state.get("artifact_inventory", [])
+    source_cache = _CompleteSourceCache(
+        file_cache,
+        raw_file_cache,
+        raw_inventory,
+        components[0] if len(components) == 1 and state.get("inspection_ledger") == [] else None,
+    )
     inventory: dict[str, dict[str, object]] = (
         {str(item.get("path", "")): item for item in raw_inventory if isinstance(item, dict)}
         if isinstance(raw_inventory, list)
@@ -3860,9 +5192,10 @@ def run_static_patterns_with_ledger(
                 remaining = MAX_FINDINGS_PER_ANALYZER - len(findings)
                 path_started_at = time.monotonic()
                 shared_remaining = transitive_remaining_seconds(cast(SkillspectorState, state))
-                path_findings: list[Finding]
+                path_findings: list[Finding] = []
                 resource_limit: LedgerReason | None
                 resource_metrics: dict[str, int | float]
+                pattern_limits: list[_StaticResourceLimitError] = []
                 path_parser_diagnostic: StaticParserDiagnostic | None = None
                 source_classification: PythonSourceClassification | None = None
                 fully_scanned_aggregate_overflow = False
@@ -3917,13 +5250,16 @@ def run_static_patterns_with_ledger(
                             timeout_seconds=shared_remaining,
                             started_at=path_started_at,
                             python_ast=python_ast,
-                            python_source=python_source,
+                            source_classification=source_classification
+                            or PythonSourceClassification.NON_PYTHON,
                             readable_binary=bool(artifact.get("readable_binary")),
+                            source_cache=source_cache,
                             python_import_bounds=python_import_bounds,
                         )
                         path_parser_diagnostic = getattr(
                             resource_metrics, "parser_diagnostic", None
                         )
+                        pattern_limits = list(getattr(resource_metrics, "pattern_limits", ()))
                         notice_spans = getattr(resource_metrics, "inspection_notices", ())
                         notice_lines = logical_line_starts(content) if notice_spans else []
                         for start, end in notice_spans:
@@ -3973,16 +5309,17 @@ def run_static_patterns_with_ledger(
                             or observed_seconds >= runtime_limit
                         )
                         if expired:
+                            if resource_limit is not LedgerReason.RUNTIME_LIMIT:
+                                resource_metrics = {
+                                    "observed_seconds": observed_seconds,
+                                    "limit_seconds": runtime_limit,
+                                }
                             resource_limit = LedgerReason.RUNTIME_LIMIT
-                            resource_metrics = {
-                                "observed_seconds": observed_seconds,
-                                "limit_seconds": runtime_limit,
-                            }
                             path_findings = _cleanup_expired_path_findings(
                                 pattern_modules,
                                 path_findings,
                             )
-                        elif has_postprocessor:
+                        elif has_postprocessor or _privilege_candidates(content, path_findings):
                             path_findings = _postprocess_path_findings(
                                 content,
                                 pattern_modules,
@@ -3990,6 +5327,7 @@ def run_static_patterns_with_ledger(
                                 python_ast=python_ast,
                                 started_at=path_started_at,
                                 timeout_seconds=runtime_limit,
+                                pattern_limits=pattern_limits,
                             )
                             postprocessed = True
                             observed_seconds = max(0.0, time.monotonic() - path_started_at)
@@ -4030,8 +5368,13 @@ def run_static_patterns_with_ledger(
                         ):
                             resource_limit = None
                             resource_metrics = {}
+                        if resource_limit is None and pattern_limits:
+                            resource_limit = pattern_limits[0].reason
+                            resource_metrics = pattern_limits[0].metrics
                     except _StaticResourceLimitError as exc:
-                        path_findings = []
+                        path_findings = _cleanup_expired_path_findings(
+                            pattern_modules, path_findings
+                        )
                         resource_limit = exc.reason
                         resource_metrics = exc.metrics
                         path_parser_diagnostic = path_parser_diagnostic or getattr(
@@ -4059,6 +5402,11 @@ def run_static_patterns_with_ledger(
                     }
                     path_findings = path_findings[:remaining]
                     resource_limit = LedgerReason.OUTPUT_LIMIT
+                if (
+                    pattern_limits
+                    and pattern_limits[0].reason is LedgerReason.PRIVILEGE_PARSER_ERROR
+                ):
+                    resource_limit = LedgerReason.PRIVILEGE_PARSER_ERROR
                 findings.extend(path_findings)
                 oversized_python = (
                     source_classification is not None
@@ -4098,14 +5446,14 @@ def run_static_patterns_with_ledger(
                     parser_diagnostic=_public_parser_diagnostic(content, path_parser_diagnostic),
                     observed_characters=(
                         int(resource_metrics["observed_characters"])
-                        if partial_reason is LedgerReason.JSON_QUOTE_OWNERSHIP_LIMIT
+                        if "observed_characters" in resource_metrics
                         else len(content)
                         if partial_reason is LedgerReason.SIZE_LIMIT
                         else None
                     ),
                     limit_characters=(
                         int(resource_metrics["limit_characters"])
-                        if partial_reason is LedgerReason.JSON_QUOTE_OWNERSHIP_LIMIT
+                        if "limit_characters" in resource_metrics
                         else MAX_FILE_CHARS
                         if partial_reason is LedgerReason.SIZE_LIMIT
                         else None

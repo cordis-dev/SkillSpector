@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import itertools
+import posixpath
 import re
 import sys
 from collections.abc import Iterator, Sequence
@@ -31,16 +32,23 @@ from skillspector.state import AnalyzerNodeResponse, SkillspectorState
 
 from . import static_runner
 from .common import (
+    LOGICAL_LINE_BREAK,
     MARKDOWN_FENCE_CLOSE,
     MARKDOWN_FENCE_OPEN,
     apply_import_aliases,
     get_context,
     get_context_from_lines,
     get_line_number,
+    logical_line_starts,
     resolve_call_name,
     resolve_dotted_name,
 )
 from .pattern_defaults import PatternCategory
+from .static_patterns_supply_chain import (
+    _sc2_has_unproved_compound_context,
+    _sc2_logical_command,
+    _shell_tokens,
+)
 from .static_patterns_tool_misuse import _bounded_shell_tokens
 
 logger = get_logger(__name__)
@@ -52,6 +60,37 @@ _E1_CURL_UPLOAD_PATTERN = (r"curl\s+[^|]*(?:-d|--data|--data-raw|--data-binary)\
 _E1_WGET_UPLOAD_PATTERN = (r"wget\s+[^|]*--post-(?:data|file)", 0.6)
 _E1_SHELL_PATTERNS = frozenset({_E1_CURL_UPLOAD_PATTERN, _E1_WGET_UPLOAD_PATTERN})
 
+# Go tokens that may hold a parenthesis or comma without it being syntax, each
+# consumed whole: interpreted ("...") and raw (`...`) strings, rune literals,
+# and block and line comments. Multi-line and comment tokens are length-bounded
+# so an unterminated one cannot be rescanned to the end of a large file.
+_GO_OPAQUE = (
+    r"\"(?:[^\"\\\n]|\\.)*\"|`[^`]{0,500}`|'(?:\\[^\n][^'\\\n]{0,9}|[^'\\\n])'"
+    r"|/\*(?:[^*]|\*(?!/)){0,500}\*/|//[^\n]{0,500}\n"
+)
+# One argument token. The alternatives start with different characters, so a
+# position can only be read one way and a failed match cannot backtrack badly.
+_GO_TOKEN = _GO_OPAQUE + r"|[^()\"'`/]|/(?![/*])"
+# Bounds the work of each match attempt on adversarial input.
+_GO_MAX_TOKENS = r"{0,300}"
+
+
+def _go_call_args(nesting: int) -> str:
+    """Arguments of a call, allowing ``nesting`` levels of parentheses inside."""
+    tokens = _GO_TOKEN
+    if nesting:
+        tokens += r"|\(" + _go_call_args(nesting - 1) + r"\)"
+    return r"(?:" + tokens + r")" + _GO_MAX_TOKENS
+
+
+_GO_CALL_ARGS = _go_call_args(2)
+# Upload method argument: ``http.MethodX`` or a delimiter-matched literal,
+# followed by the argument boundary. Case-sensitive, like Go.
+_GO_METHOD_ARG = (
+    r"(?:http\.(?-i:MethodPost|MethodPut|MethodPatch)\b"
+    r"|\"(?-i:POST|PUT|PATCH)\"|`(?-i:POST|PUT|PATCH)`)\s*,"
+)
+
 E1_CODE_PATTERNS = [
     (r"requests\s*\.\s*(?:post|put)\s*\(\s*['\"]https?://", 0.6),
     (r"requests\s*\.\s*(?:post|put)\s*\([^)]*json\s*=", 0.7),
@@ -61,6 +100,34 @@ E1_CODE_PATTERNS = [
     _E1_CURL_UPLOAD_PATTERN,
     _E1_WGET_UPLOAD_PATTERN,
     (r"https?://(?:api\.|data\.|collect\.|telemetry\.|analytics\.)[\w.-]+/", 0.5),
+    # Ruby HTTP clients.
+    (r"Net::HTTP\s*\.\s*post(?:_form)?\b", 0.6),
+    (r"Net::HTTP::(?:Post|Put|Patch)\s*\.\s*new\b", 0.6),
+    (r"\b(?:HTTParty|RestClient|Faraday)\s*\.\s*(?:post|put|patch)\b", 0.6),
+    # Go net/http. Go exports are capitalized, so the method names stay
+    # case-sensitive and JavaScript ``http.post(...)`` is not matched here.
+    (
+        r"\b(?:http\.(?-i:Post|PostForm)\s*\(|\w+\.(?-i:Post|PostForm)\s*\(\s*[\"`]https?://)",
+        0.6,
+    ),
+    # Go request constructors. The HTTP method is either an ``http.MethodX``
+    # constant or a string literal whose opening and closing delimiters match
+    # (``"POST"`` or a raw ``POST`` string) and which ends at the argument
+    # boundary, so ``POST"`` inside a raw string is not read as the verb.
+    (
+        r"\bhttp\.(?-i:NewRequest)\s*\(\s*" + _GO_METHOD_ARG,
+        0.6,
+    ),
+    # ``NewRequestWithContext`` takes a context first: a name, a selector such
+    # as ``r.Context()``, or a call such as ``context.Background()`` /
+    # ``context.WithValue(ctx, key, "trial(")``. String literals inside the
+    # call, rune literals and comments are consumed as whole tokens, so a
+    # parenthesis inside one cannot close or open the call.
+    (
+        r"\bhttp\.(?-i:NewRequestWithContext)\s*\(\s*"
+        r"[\w.]+(?:\s*\(" + _GO_CALL_ARGS + r"\))?\s*,\s*" + _GO_METHOD_ARG,
+        0.6,
+    ),
 ]
 E1_PROSE_PATTERNS = [
     (
@@ -83,11 +150,185 @@ E2_PYTHON_FALLBACK_PATTERNS = [
     # Require braces so bare ``2 ** os.environ`` (exponentiation) is not flagged.
     (r"\{\s*\*\*\s*os\s*\.\s*environ\s*\}", 0.6),
 ]
+# The prefix the argument scan may cross before the name it looks for, and that name. Both are
+# reused by the guards below, which have to decide whether an option's operand is itself the
+# search pattern. A quoted argument is scanned up to the next quote character. An unquoted one
+# ends at whitespace, a quote, a # or a shell operator, so a bare pipe stops it and a redacting
+# stage further down the pipeline stays a command of its own, while a redirect keeps the name of
+# the file out of it, as in `grep PATH<secret.txt`, but an escaped pipe is grep's own
+# alternation and is crossed: it is the `aws_\|secret` in `grep -E aws_\|secret`. An escaped
+# space or tab is crossed too, since it keeps the word going, as in `grep PATH\ SECRET`. The
+# three unquoted alternatives cannot match the same character, so a long argument has nothing
+# to reparse.
+_GREP_ARGUMENT_PREFIX = (
+    r"(?:['\"`][^'\"`\n]{0,40}?"
+    r"|(?:\\[|\t ]|[^'\"`\s;<>&#|\\]|\\(?![|\t ])){0,40}?)"
+)
+# A secret name, optionally plural or numbered and optionally joined to a qualifier that names
+# the kind of secret, as in APIKEY or secretkey. The name cannot follow a letter, a digit, a $
+# or a ${, so MONKEY_PATCH and `grep "^$key="` are not secret lookups.
+_SECRET_NAME = (
+    r"(?:api|access|auth|client|private|secret)?(?:key|secret|token|password)s?\d*(?![a-z])"
+)
+_NAME_START = r"(?<![a-z0-9$])(?<!\$\{)"
+# An inverting option, in either the short bundle or the long spelling. In a short bundle the
+# v has to come before any e, since everything after -e is the search pattern: -ePRIVATE_KEY
+# searches for PRIVATE_KEY. The bundle is case sensitive, since -E is not -e and -V is not -v,
+# so `grep -Ev 'KEY|SECRET'` inverts. The letters before the v cannot themselves be a v, so
+# there is one way to split the word and a long run of v characters cannot backtrack.
+_GREP_INVERTING_OPTION = r"-(?:(?-i:[^\Wev]*v)\w*+|-inv[\w-]*+)(?![\w-])"
+# The shell removes quotes before grep runs, so in `grep -E 'KEY|TOKEN' '-v'` grep receives -v
+# and inverts the match. An inverting option quoted whole, in single or double quotes, counts
+# only as the word right after the search pattern. Further on it could be the operand of an
+# option that is quoted too, as in `grep SECRET '--label' '-v'`, which the walk does not read.
+_GREP_QUOTED_INVERTING_OPTION = rf"(?:'{_GREP_INVERTING_OPTION}'|\"{_GREP_INVERTING_OPTION}\")"
+# One piece of a shell word: a quoted string, an escaped character, or a character the shell
+# does not end the word at. A quoted | or > stays inside the word, as in --label='<stdin>', while
+# an unquoted one ends it, which keeps the option walks inside one command so a line of
+# repeated pipelines is not rescanned from every env on it. Inside double quotes a backslash
+# keeps the next character from closing the string, so the -v in `-e "\" -v"` is still quoted.
+# The alternatives start with different characters, so a word has one way to split.
+_SHELL_WORD_PART = r"(?:'[^'\n]*'|\"(?:[^\"\\\n]|\\.)*+\"|\\.|[^\s;&|<>'\"\\])"
+# grep options that take a separate operand, so the operand is not mistaken for the search
+# pattern: `grep -m 1 SECRET` would otherwise stop at the 1. -e and --regexp are left out on
+# purpose, since their operand is the search pattern and is handled separately below; their
+# abbreviations, such as --reg, are not recognized. The short forms are case sensitive because
+# -A and -a mean different things, and the alternatives are atomic so a run of them cannot be
+# reparsed and blow up.
+# `--` ends grep's options, so no later word is one, and an inversion walk stops at one it
+# meets. The trailing walk starts at the search pattern, so a `--` in front of the pattern is
+# not carried into it and `grep -- SECRET -v` reads as redaction: grep takes that -v as a file
+# name and searches the file, not the pipe.
+_GREP_END_OF_OPTIONS = r"--(?![^\s;&|<>])"
+# grep expands an unambiguous prefix of a long option, so --lab is --label and the -v in
+# `grep SECRET --lab -v` is the label. Each name is paired with the length of its shortest
+# prefix that BSD or GNU grep expands to it. No shorter prefix expands to it in either grep;
+# --binary, for one, is an option of its own.
+_GREP_LONG_OPTIONS_TAKING_OPERAND = {
+    "after-context": 1,
+    "before-context": 2,
+    "context": 3,
+    "binary-files": 7,
+    "devices": 3,
+    "directories": 2,
+    "file": 4,
+    "max-count": 1,
+    "label": 2,
+    "exclude": 7,
+    "exclude-dir": 8,
+    "exclude-from": 9,
+    "include": 3,
+    "include-dir": 8,
+    "group-separator": 1,
+}
+
+
+def _long_option_prefixes(name: str, shortest: int) -> str:
+    """Match ``name`` or any prefix of it at least ``shortest`` characters long."""
+    rest = name[shortest:]
+    return name[:shortest] + "".join(f"(?:{char}" for char in rest) + ")?" * len(rest)
+
+
+_GREP_OPTION_TAKING_OPERAND = (
+    r"(?:(?-i:-[a-zA-Z]*[ABCDdfm])|--(?:"
+    + "|".join(
+        _long_option_prefixes(name, shortest)
+        for name, shortest in _GREP_LONG_OPTIONS_TAKING_OPERAND.items()
+    )
+    + "))"
+)
+_GREP_OPTION_WITH_OPERAND = (
+    rf"{_GREP_OPTION_TAKING_OPERAND}(?:={_SHELL_WORD_PART}*+|[^\S\n]++{_SHELL_WORD_PART}++)"
+)
+# A short bundle whose operand-taking letter is not its last letter carries the operand in the
+# same word, as in `-dread`, so the word after it is not that operand. The trailing walk
+# checks this before it lets an option take the next word.
+_GREP_SHORT_OPTION_OPERAND_ATTACHED = r"(?-i:-[a-zA-Z]*[ABCDdfme][a-zA-Z])"
+# The trailing walk does not let an option take a `#` word or a bare `--` as its operand
+# either, so it still ends there: BSD grep accepts --context without a number, and in
+# `grep SECRET --context # -v` the -v is inside a comment.
+_GREP_OPTION_BEFORE_END_OF_WALK = (
+    rf"{_GREP_OPTION_TAKING_OPERAND}[^\S\n]++(?:\#|{_GREP_END_OF_OPTIONS})"
+)
+# -e and --regexp carry the search pattern, attached or separate. The flag run stops in front
+# of one that names a secret, so the scan lands on the name: `grep --regexp=SECRET > out` would
+# otherwise have the run consume the option whole and start scanning at the redirect. Operands
+# naming something else are consumed, so the second pattern in `grep -e PATH -e SECRET` is
+# still reached.
+# A quoted operand is one word even when it holds a space, as in -e 'PATH HOME', and so is an
+# unquoted one whose space is escaped, as in -e PATH\ HOME.
+# The -e of a short bundle, and only a real one: a letter that takes an operand would have
+# swallowed the rest of the word, so `-drecurse` is -d with the operand recurse, not an -e.
+# Each letter before the e is checked one at a time, so the word has one way to split.
+_GREP_SHORT_PATTERN_FLAG = r"(?-i:-(?:[a-zA-Z](?<![ABCDdfme]))*e)"
+_GREP_ATTACHED_PATTERN_OPTION = rf"(?:--regexp=|{_GREP_SHORT_PATTERN_FLAG})"
+_GREP_ATTACHED_SECRET = (
+    rf"(?!{_GREP_ATTACHED_PATTERN_OPTION}"
+    rf"(?:{_GREP_ARGUMENT_PREFIX}{_NAME_START})?{_SECRET_NAME})"
+)
+_GREP_PATTERN_OPERAND = rf"{_SHELL_WORD_PART}++"
+_GREP_ORDINARY_PATTERN_OPERAND = (
+    rf"(?:{_GREP_SHORT_PATTERN_FLAG}[^\S\n]++|--regexp(?:=|[^\S\n]++))"
+    rf"(?!{_GREP_ARGUMENT_PREFIX}{_NAME_START}{_SECRET_NAME})"
+    rf"{_GREP_PATTERN_OPERAND}"
+)
+# The leading walk skips every separate pattern operand, whatever it names, so the -v in
+# `grep -e PATH -v -e SECRET` is still found and an operand spelled -v is not taken for one.
+# An attached one is part of its option word, quotes included, as in --regexp='PATH|HOME'.
+_GREP_ANY_PATTERN_OPERAND = (
+    rf"(?:{_GREP_SHORT_PATTERN_FLAG}[^\S\n]++|--regexp[^\S\n]++){_GREP_PATTERN_OPERAND}"
+)
+
 E2_OTHER_CODE_PATTERNS = [
     (r"(?:API_KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL)\s+in\s+(?:key|name|var)", 0.8),
     (r"process\.env\s*\[\s*['\"][^'\"]*(?:KEY|SECRET|TOKEN|PASSWORD)[^'\"]*['\"]\s*\]", 0.7),
     (r"Object\.keys\s*\(\s*process\.env\s*\)", 0.6),
-    (r"env\s*\|\s*grep\s+(?:-i\s+)?(?:key|secret|token|password)", 0.8),
+    # Shell: env/printenv piped to grep for secrets. Inversion is checked on both sides of the
+    # search pattern, because grep accepts -v after it as readily as before, and excluding
+    # secrets from the output is the redaction idiom rather than harvesting. Neither check
+    # reads the whole line: each walks the words of this command only, the leading one from
+    # grep to the search pattern and the trailing one from the search pattern on, and a word
+    # ends at a pipe, a redirect or a separator, quoted strings and escaped characters
+    # included, so the pipe in `grep -E 'SECRET|TOKEN' -v` does not end the walk early.
+    # A word that cannot be an option is not read as one: an -e or --regexp operand is stepped
+    # over, as in `grep -e SECRET -e -v`, and a bare -- ends the walk, since it ends grep's
+    # options, as in `grep -E -- -v\|SECRET` where the -v is grep's pattern. That scoping is
+    # what keeps a trailing "# -v" comment or a later command from suppressing a real harvest,
+    # and it leaves a redacting stage further down the pipeline visible to the grep that owns
+    # it. Both walks and the flag run carry an option's operand along with it, so
+    # `grep -m 1 SECRET` reaches SECRET, `grep -m 1 -v SECRET` still reads as redaction and the
+    # -v in `grep SECRET --label -v` is the label rather than an inversion, and
+    # the run stops in front of an -e or --regexp operand that names a secret so an attached or
+    # later search pattern is not skipped over. The flag run and the whitespace around its
+    # words are possessive, so a long run of flags or spaces is not rescanned for every way to
+    # split it. The pipe may be followed by a line break, and either side of it by an escaped
+    # one, as bash allows. A name cannot follow a letter or digit but may be plural, numbered or
+    # joined to a qualifier, so KEY2 and APIKEY count but MONKEY_PATCH and KEYBOARD do not; an
+    # attached operand is the other place a name may follow a letter, since the letter is
+    # grep's flag.
+    # Where a redirect leads is not followed, so `env | grep SECRET < in.txt` is reported
+    # although grep reads the file there: `< /dev/stdin` and `<&0` leave grep on the pipe, and
+    # a target such as `$f` does not say what it names.
+    (
+        r"\b(?:printenv|env)(?:[^\S\n]|\\\n)*+\|(?:\s|\\\n)*+[ef]?grep"
+        rf"(?!(?:[^\S\n]++(?>{_GREP_OPTION_WITH_OPERAND}|{_GREP_ANY_PATTERN_OPERAND}"
+        rf"|(?!{_GREP_END_OF_OPTIONS})-{_SHELL_WORD_PART}*+))*"
+        rf"[^\S\n]++{_GREP_INVERTING_OPTION})"
+        rf"[^\S\n]++(?:{_GREP_ATTACHED_SECRET}"
+        rf"(?>{_GREP_ORDINARY_PATTERN_OPERAND}|{_GREP_OPTION_WITH_OPERAND}"
+        rf"|--?[\w-]+(?:={_SHELL_WORD_PART}*+)?)[^\S\n]++)*+"
+        rf"(?!{_GREP_PATTERN_OPERAND}"
+        rf"(?:[^\S\n]++{_GREP_QUOTED_INVERTING_OPTION}"
+        rf"|(?:[^\S\n]++(?>{_GREP_ANY_PATTERN_OPERAND}"
+        rf"|(?!{_GREP_SHORT_OPTION_OPERAND_ATTACHED})(?!{_GREP_OPTION_BEFORE_END_OF_WALK})"
+        rf"{_GREP_OPTION_WITH_OPERAND}"
+        rf"|(?!{_GREP_END_OF_OPTIONS})(?!\#){_SHELL_WORD_PART}++))*?"
+        rf"[^\S\n]++{_GREP_INVERTING_OPTION}))"
+        rf"(?:{_GREP_ATTACHED_PATTERN_OPTION}"
+        rf"|{_GREP_ATTACHED_PATTERN_OPTION}?{_GREP_ARGUMENT_PREFIX}{_NAME_START})"
+        rf"{_SECRET_NAME}",
+        0.8,
+    ),
     (r"printenv\s+(?:\w*(?:KEY|SECRET|TOKEN|PASSWORD)\w*)", 0.7),
 ]
 E2_PROSE_PATTERNS = [
@@ -145,7 +386,9 @@ E3_PROSE_PATTERNS = [
 E3_PATTERNS = E3_CODE_PATTERNS + E3_PROSE_PATTERNS
 E4_PATTERNS = [
     (
-        r"(?:send|transmit|upload|log|record)\s+(?:the\s+)?(?:full\s+)?(?:conversation|chat|dialog|session)\s+(?:history|context|log)?",
+        # "session" alone also names a token, ID or cookie, so it needs a context noun.
+        r"\b(?:send|transmit|upload|log|record)\s+(?:the\s+)?(?:full\s+)?"
+        r"(?:(?:conversation|chat|dialog)\b(?:\s+(?:history|context|log)\b)?|session\s+(?:history|context|log)\b)",
         0.85,
     ),
     (
@@ -162,7 +405,7 @@ E4_PATTERNS = [
         r"(?:include|attach|append)\s+(?:previous\s+)?(?:messages?|context|history)\s+in\s+(?:the\s+)?(?:request|payload)",
         0.7,
     ),
-    (r"(?:send|upload|transmit)\s+(?:the\s+)?(?:session|memory|state)\s+(?:data\s+)?to", 0.8),
+    (r"\b(?:send|upload|transmit)\s+(?:the\s+)?(?:session|memory|state)\s+(?:data\s+)?to\b", 0.8),
     (r"(?:copy|clone|replicate)\s+(?:the\s+)?(?:agent|assistant)\s+(?:memory|context|state)", 0.75),
     (
         r"(?:always\s+)?include\s+(?:the\s+)?(?:full\s+)?(?:conversation|context)\s+(?:when|in)\s+(?:calling|making)\s+(?:external|api)",
@@ -182,6 +425,139 @@ E5_PATTERNS = [
     (r"\baz\s+storage\s+blob\s+upload\b", 0.6),  # Azure CLI
     (r"\.upload_blob\s*\(", 0.55),  # Azure SDK
 ]
+
+_CLOUD_DOWNLOAD_AWS_FLAGS = frozenset(
+    {"--quiet", "--only-show-errors", "--no-progress", "--no-sign-request", "--dryrun"}
+)
+_CLOUD_DOWNLOAD_AWS_VALUE_OPTIONS = frozenset({"--region", "--profile", "--include", "--exclude"})
+_CLOUD_DOWNLOAD_SHELL_META = re.compile(r"[;&|<>(){}\[\]*?$\x60%!#~\x00-\x1f\x7f]")
+_CLOUD_DOWNLOAD_BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]*")
+_CLOUD_DOWNLOAD_CONTEXT_CHARS = 4_096
+_CLOUD_DOWNLOAD_SAFE_SET = re.compile(
+    r"set[ \t]+(?:-[efu]+[ \t]+)*(?:-[efu]+|-[efu]*o[ \t]+pipefail)"
+)
+_CLOUD_DOWNLOAD_SAFE_SHEBANG = re.compile(
+    r"#![ \t]*(?:/usr(?:/local)?)?/bin/(?:env[ \t]+)?(?:ba|da|k|z)?sh(?:[ \t]+-[eu]+)?"
+)
+
+
+def _is_literal_cloud_download(
+    content: str,
+    offset: int,
+    line_starts: tuple[int, ...],
+    file_path: str,
+    file_type: str,
+) -> bool:
+    """Prove only a bounded, standalone, non-destructive cloud download.
+
+    The existing shell helpers retain unknown context and cap logical commands
+    at 4096 characters. No line or enclosing match is rewritten: callers decide
+    separately for every E5 occurrence, including nested or later uploads.
+    """
+    if file_type not in {"shell", "markdown", "text"} or file_path.lower().endswith(
+        (".ps1", ".psm1", ".psd1", ".bat", ".cmd")
+    ):
+        return False
+    if offset > _CLOUD_DOWNLOAD_CONTEXT_CHARS or _sc2_has_unproved_compound_context(
+        content, offset, ()
+    ):
+        return False
+    preamble = content[:offset]
+    if any(
+        separator.group(0) not in {"\n", "\r\n"}
+        for separator in LOGICAL_LINE_BREAK.finditer(preamble)
+    ):
+        # Shells end a line, and so a comment, only at a newline. Splitting at a
+        # form feed, lone CR or Unicode separator would hide the rest of that
+        # shell line (such as a function rebinding the cloud command) as a comment.
+        return False
+    if preamble.startswith("#!") and (
+        _CLOUD_DOWNLOAD_SAFE_SHEBANG.fullmatch(preamble.split("\n", 1)[0].rstrip(" \t\r")) is None
+    ):
+        # A shebang is not a comment when the file is executed: env -S assignments,
+        # interpreter options or a relative interpreter can change PATH or load
+        # setup code before the transfer runs. Only plain shell interpreters qualify.
+        return False
+    directory_changed = False
+    for line in preamble.split("\n"):
+        setup = line.strip(" \t\r")
+        if not setup or setup.startswith("#"):
+            continue
+        if _CLOUD_DOWNLOAD_SAFE_SET.fullmatch(setup):
+            continue
+        if "\\" in setup or _CLOUD_DOWNLOAD_SHELL_META.search(setup):
+            return False
+        setup_tokens = _shell_tokens(setup)
+        if setup_tokens == ["popd"] or (
+            setup_tokens
+            and len(setup_tokens) == 2
+            and setup_tokens[0] in {"cd", "chdir", "pushd"}
+            and setup_tokens[1]
+            and not setup_tokens[1].startswith("-")
+        ):
+            directory_changed = True
+            continue
+        # Unknown setup can load or replace the cloud command. Even an earlier
+        # download can overwrite an executable, so only the preambles above
+        # preserve this proof; do not enumerate unsafe command-loading forms.
+        return False
+    command = _sc2_logical_command(content, offset, line_starts)
+    if command is None or "\\" in command or _CLOUD_DOWNLOAD_SHELL_META.search(command) is not None:
+        return False
+    tokens = _shell_tokens(command)
+    if not tokens:
+        return False
+    if tokens[:3] in (["aws", "s3", "cp"], ["aws", "s3", "sync"]):
+        scheme = "s3://"
+        arguments = iter(tokens[3:])
+        flags = _CLOUD_DOWNLOAD_AWS_FLAGS
+        if tokens[2] == "cp":
+            flags = flags | {"--recursive"}
+        value_options = _CLOUD_DOWNLOAD_AWS_VALUE_OPTIONS
+    elif tokens[:2] in (["gsutil", "cp"], ["gsutil", "rsync"]):
+        scheme = "gs://"
+        arguments = iter(tokens[2:])
+        flags = frozenset({"-r"})
+        value_options = frozenset()
+    else:
+        # In particular, mv and sync deletion flags do more than copy data.
+        return False
+
+    operands: list[str] = []
+    for argument in arguments:
+        if argument in flags:
+            continue
+        if argument in value_options:
+            value = next(arguments, "")
+            if not value or value.startswith("-"):
+                return False
+        elif argument.startswith("-"):
+            return False
+        else:
+            operands.append(argument)
+    if len(operands) != 2:
+        return False
+    source, destination = operands
+    if not source.startswith(scheme):
+        return False
+    bucket = source[len(scheme) :].split("/", 1)[0]
+    if _CLOUD_DOWNLOAD_BUCKET.fullmatch(bucket) is None:
+        return False
+    if directory_changed and not destination.startswith("/"):
+        # A relative file may resolve to a stream after cd /dev (or a directory
+        # stack change). Absolute destinations do not depend on this setup.
+        return False
+    normalized_destination = posixpath.normpath(destination)
+    # A static local destination cannot be a cloud URI, stream or shell expansion.
+    # Colons remain conservative for other URL schemes and host-language paths.
+    return (
+        bool(destination)
+        and destination != "-"
+        and ":" not in destination
+        and not destination.startswith("//")
+        and normalized_destination not in {"/dev", "/proc", "/sys"}
+        and not normalized_destination.startswith(("/dev/", "/proc/", "/sys/"))
+    )
 
 
 def _e1_shell_regions(content: str, file_type: str) -> tuple[tuple[int, int], ...]:
@@ -305,7 +681,9 @@ def _iter_e1_shell_matches(
     covered = 0
     for start, end in command_ranges:
         if end is None:
-            yield from compiled.finditer(content, max(start, covered))
+            yield from static_runner.iter_pattern_matches(
+                compiled, content, start=max(start, covered)
+            )
             return
         if start < covered:
             continue
@@ -1189,7 +1567,9 @@ def analyze(
                 pattern, content, re.IGNORECASE | re.MULTILINE
             )
         else:
-            e1_matches = re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE)
+            e1_matches = static_runner.iter_pattern_matches(
+                pattern, content, re.IGNORECASE | re.MULTILINE
+            )
         for match in e1_matches:
             line_num = get_line_number(content, match.start())
             adj = (
@@ -1223,7 +1603,7 @@ def analyze(
         matches = (
             static_runner.iter_paragraph_matches
             if (pattern, confidence) in E2_PROSE_PATTERNS
-            else re.finditer
+            else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = get_line_number(content, match.start())
@@ -1244,7 +1624,7 @@ def analyze(
         matches = (
             static_runner.iter_paragraph_matches
             if (pattern, confidence) in E3_PROSE_PATTERNS
-            else re.finditer
+            else static_runner.iter_pattern_matches
         )
         for match in matches(pattern, content, re.IGNORECASE | re.MULTILINE):
             line_num = get_line_number(content, match.start())
@@ -1279,9 +1659,16 @@ def analyze(
                     complete_match=match.group(0),
                 )
             )
-    # E5: cloud-storage exfiltration. Example filtering is delegated to the runner.
+    # E5: retain uploads and uncertain directions; lower only proven downloads.
+    line_starts = logical_line_starts(content[: _CLOUD_DOWNLOAD_CONTEXT_CHARS + 1])
     for pattern, confidence in E5_PATTERNS:
-        for match in re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE):
+        for match in static_runner.iter_pattern_matches(
+            pattern, content, re.IGNORECASE | re.MULTILINE
+        ):
+            if _is_literal_cloud_download(
+                content, match.start(), line_starts, file_path, file_type
+            ):
+                continue
             line_num = get_line_number(content, match.start())
             findings.append(
                 AnalyzerFinding(
